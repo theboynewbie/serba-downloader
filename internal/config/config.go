@@ -29,7 +29,7 @@ func Load() Config {
 	}
 
 	return Config{
-		Port:               getEnv("PORT", "8080"),
+		Port:               getEnv("PORT", "7000"),
 		DownloadDir:        getEnv("DOWNLOAD_DIR", defaultDir),
 		FileTTL:            getDurationEnv("FILE_TTL", 30*time.Minute),
 		MaxConcurrent:      getIntEnv("MAX_CONCURRENT", 3, 1, 16),

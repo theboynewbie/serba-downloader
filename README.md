@@ -25,7 +25,7 @@ Aplikasi web self-hosted berbahasa **Go** penuh untuk mengunduh video dan audio 
    - **Compose path**: `docker-compose.yml`
 5. *(Opsional)* Sesuaikan environment variables jika diperlukan (misalnya `MAX_CONCURRENT`, `FILE_TTL`).
 6. Klik **Deploy the stack**.
-7. Setelah container berstatus `healthy`, buka browser ke `http://<IP-SERVER>:8080`.
+7. Setelah container berstatus `healthy`, buka browser ke `http://<IP-SERVER>:7000`.
 
 ### Opsi 2: Portainer Web Editor
 
@@ -39,7 +39,7 @@ Aplikasi web self-hosted berbahasa **Go** penuh untuk mengunduh video dan audio 
 
 | Variable | Default | Keterangan |
 | --- | --- | --- |
-| `PORT` | `8080` | Port HTTP server |
+| `PORT` | `7000` | Port HTTP server |
 | `DOWNLOAD_DIR` | `/data/downloads` | Direktori penyimpanan sementara |
 | `FILE_TTL` | `30m` | Durasi retensi file sebelum dihapus otomatis |
 | `MAX_CONCURRENT` | `3` | Jumlah maksimal unduhan berjalan bersamaan |
@@ -67,4 +67,4 @@ go test -v ./...
 go run ./cmd/server
 ```
 
-Buka `http://localhost:8080`.
+Buka `http://localhost:7000`.

@@ -28,14 +28,14 @@ COPY --from=builder /out/serba-download /usr/local/bin/serba-download
 USER serba
 WORKDIR /data
 
-ENV PORT=8080 \
+ENV PORT=7000 \
     DOWNLOAD_DIR=/data/downloads \
     FILE_TTL=30m \
     MAX_CONCURRENT=3
 
-EXPOSE 8080
+EXPOSE 7000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:8080/api/health || exit 1
+    CMD curl -fsS http://127.0.0.1:7000/api/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/serba-download"]

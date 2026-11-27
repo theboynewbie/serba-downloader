@@ -54,7 +54,7 @@ func (fakeRunner) Download(_ context.Context, _ *downloader.Job, targetDir strin
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
 	cfg := config.Config{
-		Port:          "8080",
+		Port:          "7000",
 		DownloadDir:   t.TempDir(),
 		FileTTL:       10 * time.Minute,
 		MaxConcurrent: 2,
