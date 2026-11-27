@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/theboynewbie/serba-downloader/internal/config"
 	"github.com/theboynewbie/serba-downloader/internal/platform"
@@ -22,16 +23,27 @@ import (
 const (
 	progressPrefix = "SERBA_PROG|"
 	filePrefix     = "SERBA_FILE:"
+	inspectTTL     = 5 * time.Minute
 )
+
+type cachedInspect struct {
+	info      *MediaInfo
+	expiresAt time.Time
+}
 
 // Engine wraps yt-dlp and ffmpeg execution.
 type Engine struct {
-	cfg config.Config
+	cfg     config.Config
+	cacheMu sync.RWMutex
+	cache   map[string]cachedInspect
 }
 
 // NewEngine creates a downloader Engine using the given configuration.
 func NewEngine(cfg config.Config) *Engine {
-	return &Engine{cfg: cfg}
+	return &Engine{
+		cfg:   cfg,
+		cache: make(map[string]cachedInspect),
+	}
 }
 
 // CheckHealth verifies that yt-dlp and ffmpeg binaries are reachable.
@@ -78,6 +90,10 @@ func (e *Engine) Inspect(ctx context.Context, rawURL string) (*MediaInfo, error)
 		return nil, err
 	}
 
+	if cached := e.getCachedInspect(normalizedURL); cached != nil {
+		return cached, nil
+	}
+
 	inspectCtx, cancel := context.WithTimeout(ctx, e.cfg.MaxInspectTimeout)
 	defer cancel()
 
@@ -86,6 +102,9 @@ func (e *Engine) Inspect(ctx context.Context, rawURL string) (*MediaInfo, error)
 		"--no-playlist",
 		"--no-warnings",
 		"--skip-download",
+		"--force-ipv4",
+		"--socket-timeout", "15",
+		"--extractor-retries", "2",
 	}
 	args = e.appendCookieArgs(args)
 	args = append(args, "--", normalizedURL)
@@ -115,7 +134,7 @@ func (e *Engine) Inspect(ctx context.Context, rawURL string) (*MediaInfo, error)
 	}
 	dur := int64(dump.Duration)
 
-	return &MediaInfo{
+	info := &MediaInfo{
 		ID:           dump.ID,
 		Title:        title,
 		Uploader:     uploader,
@@ -126,7 +145,34 @@ func (e *Engine) Inspect(ctx context.Context, rawURL string) (*MediaInfo, error)
 		WebpageURL:   firstNonEmpty(dump.WebpageURL, normalizedURL),
 		VideoFormats: buildVideoFormats(dump.Formats),
 		AudioFormats: defaultAudioFormats(),
-	}, nil
+	}
+	e.setCachedInspect(normalizedURL, info)
+	return info, nil
+}
+
+func (e *Engine) getCachedInspect(key string) *MediaInfo {
+	if e.cache == nil {
+		return nil
+	}
+	e.cacheMu.RLock()
+	entry, ok := e.cache[key]
+	e.cacheMu.RUnlock()
+	if !ok || time.Now().After(entry.expiresAt) {
+		return nil
+	}
+	return entry.info
+}
+
+func (e *Engine) setCachedInspect(key string, info *MediaInfo) {
+	if e.cache == nil || info == nil {
+		return
+	}
+	e.cacheMu.Lock()
+	e.cache[key] = cachedInspect{
+		info:      info,
+		expiresAt: time.Now().Add(inspectTTL),
+	}
+	e.cacheMu.Unlock()
 }
 
 // Download runs yt-dlp to download and optionally convert the media into targetDir.
@@ -141,8 +187,12 @@ func (e *Engine) Download(ctx context.Context, job *Job, targetDir string, onPro
 	outputTemplate := filepath.Join(targetDir, "%(title).80B.%(ext)s")
 	args := []string{
 		"--no-playlist",
+		"--progress",
 		"--newline",
 		"--no-warnings",
+		"--force-ipv4",
+		"--socket-timeout", "15",
+		"--concurrent-fragments", "4",
 		"--progress-template", "download:" + progressPrefix + "%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.status)s",
 		"--print", "after_move:" + filePrefix + "%(filepath)s",
 		"-o", outputTemplate,

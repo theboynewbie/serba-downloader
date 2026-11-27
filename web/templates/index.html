@@ -87,6 +87,14 @@
         <div class="feedback-bar hidden" id="errorBanner" role="alert"></div>
       </section>
 
+      <section class="card loading-card hidden" id="inspectLoading" aria-live="polite">
+        <div class="loading-row">
+          <span class="spinner spinner-accent" aria-hidden="true"></span>
+          <span class="loading-text" id="inspectLoadingText">Mengambil informasi media...</span>
+        </div>
+        <div class="skeleton-bar"></div>
+      </section>
+
       <section class="card inspector-card hidden" id="inspectorCard" aria-live="polite">
         <div class="inspector-grid">
           <div class="media-preview">
@@ -118,6 +126,7 @@
               <button type="button" class="primary-btn full-width" id="downloadBtn">
                 <span class="btn-label">Mulai Unduh</span>
               </button>
+              <div class="inline-download hidden" id="inlineDownload" aria-live="polite"></div>
             </div>
           </div>
         </div>

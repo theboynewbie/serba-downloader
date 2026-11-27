@@ -29,6 +29,22 @@ func TestParseProgressLine(t *testing.T) {
 	if _, ok := ParseProgressLine("random log line"); ok {
 		t.Fatal("expected non-progress line to return false")
 	}
+
+	fin, ok := ParseProgressLine("SERBA_PROG|100.0%|NA|00:00|finished")
+	if !ok || fin.Status != "finished" || fin.Percent != 98 {
+		t.Fatalf("unexpected finished progress parse: %+v, ok=%v", fin, ok)
+	}
+}
+
+func TestEngineInspectCache(t *testing.T) {
+	eng := NewEngine(config.Config{})
+	sample := &MediaInfo{ID: "abc", Title: "Cached Title"}
+	eng.setCachedInspect("https://youtu.be/abc", sample)
+
+	got := eng.getCachedInspect("https://youtu.be/abc")
+	if got == nil || got.Title != "Cached Title" {
+		t.Fatalf("expected cached MediaInfo, got %+v", got)
+	}
 }
 
 func TestExtractFinalFilePath(t *testing.T) {

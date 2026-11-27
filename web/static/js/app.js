@@ -7,7 +7,12 @@
     quality: 'best',
     jobs: new Map(),
     streams: new Map(),
+    pollers: new Map(),
     autoDownloaded: new Set(),
+    activeInspectorJobID: null,
+    lastAnalyzedURL: '',
+    inspectController: null,
+    debounceTimer: null,
   };
 
   const el = {
@@ -22,6 +27,8 @@
     analyzeSpinner: document.getElementById('analyzeSpinner'),
     errorBanner: document.getElementById('errorBanner'),
     platformTags: document.querySelectorAll('.plat-tag'),
+    inspectLoading: document.getElementById('inspectLoading'),
+    inspectLoadingText: document.getElementById('inspectLoadingText'),
     inspectorCard: document.getElementById('inspectorCard'),
     mediaThumb: document.getElementById('mediaThumb'),
     thumbFallback: document.getElementById('thumbFallback'),
@@ -32,6 +39,7 @@
     segBtns: document.querySelectorAll('.seg-btn'),
     formatList: document.getElementById('formatList'),
     downloadBtn: document.getElementById('downloadBtn'),
+    inlineDownload: document.getElementById('inlineDownload'),
     jobCount: document.getElementById('jobCount'),
     emptyQueue: document.getElementById('emptyQueue'),
     jobList: document.getElementById('jobList'),
@@ -49,6 +57,7 @@
   function detectClientPlatform(raw) {
     try {
       const u = new URL(raw.trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
       const host = u.hostname.toLowerCase().replace(/^(www\.|m\.|mobile\.)/, '');
       if (['youtube.com', 'youtu.be', 'music.youtube.com', 'youtube-nocookie.com'].includes(host)) return 'youtube';
       if (['instagram.com', 'instagr.am'].includes(host)) return 'instagram';
@@ -67,11 +76,36 @@
     el.platformTags.forEach((tag) => {
       tag.classList.toggle('active', tag.dataset.platform === detected);
     });
+    return detected;
+  }
+
+  function scheduleAutoAnalyze(delayMs) {
+    clearTimeout(state.debounceTimer);
+    state.debounceTimer = setTimeout(() => {
+      const val = el.urlInput.value.trim();
+      const plat = detectClientPlatform(val);
+      if (plat && val !== state.lastAnalyzedURL) {
+        analyzeURL(val, plat);
+      }
+    }, delayMs);
   }
 
   el.urlInput.addEventListener('input', () => {
     hideError();
-    syncInputUI();
+    const plat = syncInputUI();
+    if (plat) {
+      scheduleAutoAnalyze(350);
+    }
+  });
+
+  el.urlInput.addEventListener('paste', () => {
+    setTimeout(() => {
+      hideError();
+      const plat = syncInputUI();
+      if (plat) {
+        scheduleAutoAnalyze(80);
+      }
+    }, 10);
   });
 
   el.pasteBtn.addEventListener('click', async () => {
@@ -79,8 +113,11 @@
       const text = await navigator.clipboard.readText();
       if (text) {
         el.urlInput.value = text.trim();
-        syncInputUI();
+        const plat = syncInputUI();
         el.urlInput.focus();
+        if (plat) {
+          analyzeURL(el.urlInput.value.trim(), plat);
+        }
       }
     } catch (_) {
       el.urlInput.focus();
@@ -90,9 +127,19 @@
   el.clearBtn.addEventListener('click', resetInspector);
 
   function resetInspector() {
+    clearTimeout(state.debounceTimer);
+    if (state.inspectController) {
+      state.inspectController.abort();
+      state.inspectController = null;
+    }
     el.urlInput.value = '';
     state.media = null;
+    state.lastAnalyzedURL = '';
+    state.activeInspectorJobID = null;
     el.inspectorCard.classList.add('hidden');
+    el.inspectLoading.classList.add('hidden');
+    el.inlineDownload.classList.add('hidden');
+    el.inlineDownload.innerHTML = '';
     hideError();
     syncInputUI();
     el.urlInput.focus();
@@ -111,16 +158,26 @@
     }
   });
 
-  // Analyze URL
-  el.inspectForm.addEventListener('submit', async (e) => {
+  // Analyze URL on form submit
+  el.inspectForm.addEventListener('submit', (e) => {
     e.preventDefault();
     const url = el.urlInput.value.trim();
     if (!url) {
       showError('Masukkan tautan YouTube, Instagram, TikTok, atau Threads terlebih dahulu.');
       return;
     }
+    analyzeURL(url, detectClientPlatform(url));
+  });
 
-    setAnalyzing(true);
+  async function analyzeURL(url, platHint) {
+    clearTimeout(state.debounceTimer);
+    if (state.inspectController) {
+      state.inspectController.abort();
+    }
+    state.inspectController = new AbortController();
+    state.lastAnalyzedURL = url;
+
+    setAnalyzing(true, platHint);
     hideError();
 
     try {
@@ -128,6 +185,7 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url }),
+        signal: state.inspectController.signal,
       });
       const data = await res.json();
       if (!res.ok) {
@@ -135,17 +193,26 @@
       }
       renderMediaInspector(data);
     } catch (err) {
+      if (err.name === 'AbortError') return;
+      state.lastAnalyzedURL = '';
       showError(err.message);
       el.inspectorCard.classList.add('hidden');
     } finally {
       setAnalyzing(false);
     }
-  });
+  }
 
-  function setAnalyzing(loading) {
+  function setAnalyzing(loading, platHint) {
     el.analyzeBtn.disabled = loading;
     el.analyzeSpinner.classList.toggle('hidden', !loading);
     el.analyzeBtn.querySelector('.btn-label').textContent = loading ? 'Menganalisis...' : 'Analisis';
+    if (loading) {
+      const platName = platHint ? platHint.toUpperCase() : 'media';
+      el.inspectLoadingText.textContent = 'Mengambil informasi dari ' + platName + '...';
+      el.inspectLoading.classList.remove('hidden');
+    } else {
+      el.inspectLoading.classList.add('hidden');
+    }
   }
 
   function showError(msg) {
@@ -162,6 +229,9 @@
     state.media = info;
     state.mode = 'video';
     state.quality = 'best';
+    state.activeInspectorJobID = null;
+    el.inlineDownload.classList.add('hidden');
+    el.inlineDownload.innerHTML = '';
 
     el.mediaTitle.textContent = info.title || 'Media';
     el.mediaPlatform.textContent = (info.platform || '').toUpperCase();
@@ -252,6 +322,7 @@
   el.downloadBtn.addEventListener('click', async () => {
     if (!state.media) return;
     el.downloadBtn.disabled = true;
+    el.downloadBtn.querySelector('.btn-label').textContent = 'Memulai Unduhan...';
 
     try {
       const res = await fetch('/api/downloads', {
@@ -269,56 +340,138 @@
       if (!res.ok) {
         throw new Error(job.error || 'Gagal memulai unduhan.');
       }
+      state.activeInspectorJobID = job.id;
       upsertJob(job);
-      subscribeJob(job.id);
+      watchJob(job.id);
     } catch (err) {
       showError(err.message);
     } finally {
       el.downloadBtn.disabled = false;
+      el.downloadBtn.querySelector('.btn-label').textContent = 'Mulai Unduh';
     }
   });
 
   function upsertJob(job) {
     state.jobs.set(job.id, job);
     renderJobs();
+    if (job.id === state.activeInspectorJobID) {
+      renderInlineDownload(job);
+    }
+    if (job.status === 'completed') {
+      stopWatchingJob(job.id);
+      if (!state.autoDownloaded.has(job.id)) {
+        state.autoDownloaded.add(job.id);
+        triggerBrowserDownload(job.id);
+      }
+    } else if (job.status === 'failed') {
+      stopWatchingJob(job.id);
+    }
   }
 
-  function subscribeJob(jobID) {
-    if (state.streams.has(jobID)) return;
-    const es = new EventSource('/api/jobs/' + encodeURIComponent(jobID) + '/events');
-    state.streams.set(jobID, es);
+  function watchJob(jobID) {
+    if (!state.streams.has(jobID)) {
+      const es = new EventSource('/api/jobs/' + encodeURIComponent(jobID) + '/events');
+      state.streams.set(jobID, es);
 
-    es.addEventListener('progress', (evt) => {
-      try {
-        const job = JSON.parse(evt.data);
-        upsertJob(job);
-        if (job.status === 'completed') {
-          es.close();
-          state.streams.delete(jobID);
-          if (!state.autoDownloaded.has(jobID)) {
-            state.autoDownloaded.add(jobID);
-            triggerBrowserDownload(jobID);
+      es.addEventListener('progress', (evt) => {
+        try {
+          const job = JSON.parse(evt.data);
+          upsertJob(job);
+        } catch (_) {}
+      });
+
+      es.onerror = () => {
+        es.close();
+        state.streams.delete(jobID);
+      };
+    }
+
+    // Reliable polling fallback in case SSE is buffered by a reverse proxy
+    if (!state.pollers.has(jobID)) {
+      const timer = setInterval(async () => {
+        try {
+          const res = await fetch('/api/jobs/' + encodeURIComponent(jobID));
+          if (!res.ok) {
+            if (res.status === 404) stopWatchingJob(jobID);
+            return;
           }
-        } else if (job.status === 'failed') {
-          es.close();
-          state.streams.delete(jobID);
-        }
-      } catch (_) {}
-    });
+          const job = await res.json();
+          upsertJob(job);
+        } catch (_) {}
+      }, 1200);
+      state.pollers.set(jobID, timer);
+    }
+  }
 
-    es.onerror = () => {
-      es.close();
+  function stopWatchingJob(jobID) {
+    if (state.streams.has(jobID)) {
+      state.streams.get(jobID).close();
       state.streams.delete(jobID);
-    };
+    }
+    if (state.pollers.has(jobID)) {
+      clearInterval(state.pollers.get(jobID));
+      state.pollers.delete(jobID);
+    }
   }
 
   function triggerBrowserDownload(jobID) {
-    const a = document.createElement('a');
-    a.href = '/api/jobs/' + encodeURIComponent(jobID) + '/file';
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    const iframe = document.createElement('iframe');
+    iframe.style.display = 'none';
+    iframe.src = '/api/jobs/' + encodeURIComponent(jobID) + '/file';
+    document.body.appendChild(iframe);
+    setTimeout(() => iframe.remove(), 60000);
+  }
+
+  function renderInlineDownload(job) {
+    el.inlineDownload.classList.remove('hidden');
+    el.inlineDownload.innerHTML = '';
+
+    const head = document.createElement('div');
+    head.className = 'inline-dl-head mono';
+    const stage = document.createElement('span');
+    stage.textContent = job.stage || job.status;
+    const pct = document.createElement('span');
+    if (job.status === 'completed') {
+      pct.textContent = '100%' + (job.file_size > 0 ? ' · ' + formatBytes(job.file_size) : '');
+    } else if (job.status === 'failed') {
+      pct.textContent = 'Gagal';
+    } else {
+      const parts = [(job.progress || 0).toFixed(1) + '%'];
+      if (job.speed) parts.push(job.speed);
+      if (job.eta) parts.push('ETA ' + job.eta);
+      pct.textContent = parts.join(' · ');
+    }
+    head.append(stage, pct);
+
+    const track = document.createElement('div');
+    track.className = 'progress-track';
+    const fill = document.createElement('div');
+    fill.className = 'progress-fill';
+    if (job.status === 'completed') fill.classList.add('completed');
+    if (job.status === 'failed') fill.classList.add('failed');
+    fill.style.width = Math.min(100, Math.max(0, job.progress || 0)) + '%';
+    track.appendChild(fill);
+
+    el.inlineDownload.append(head, track);
+
+    if (job.status === 'completed') {
+      const actions = document.createElement('div');
+      actions.className = 'inline-dl-actions';
+      const name = document.createElement('span');
+      name.className = 'uploader-text mono';
+      name.textContent = job.filename || 'File siap';
+      const saveLink = document.createElement('a');
+      saveLink.className = 'btn-sm save';
+      saveLink.href = '/api/jobs/' + encodeURIComponent(job.id) + '/file';
+      saveLink.textContent = 'Simpan File';
+      actions.append(name, saveLink);
+      el.inlineDownload.appendChild(actions);
+    } else if (job.error) {
+      const errDiv = document.createElement('div');
+      errDiv.className = 'job-error';
+      errDiv.textContent = job.error;
+      el.inlineDownload.appendChild(errDiv);
+    }
   }
 
   function renderJobs() {
@@ -423,14 +576,15 @@
   }
 
   async function deleteJob(jobID) {
-    if (state.streams.has(jobID)) {
-      state.streams.get(jobID).close();
-      state.streams.delete(jobID);
-    }
+    stopWatchingJob(jobID);
     try {
       await fetch('/api/jobs/' + encodeURIComponent(jobID), { method: 'DELETE' });
     } catch (_) {}
     state.jobs.delete(jobID);
+    if (state.activeInspectorJobID === jobID) {
+      state.activeInspectorJobID = null;
+      el.inlineDownload.classList.add('hidden');
+    }
     renderJobs();
   }
 
@@ -458,7 +612,7 @@
       (data.jobs || []).forEach((job) => {
         state.jobs.set(job.id, job);
         if (job.status === 'queued' || job.status === 'downloading' || job.status === 'processing') {
-          subscribeJob(job.id);
+          watchJob(job.id);
         }
       });
       renderJobs();

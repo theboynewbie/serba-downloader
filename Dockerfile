@@ -20,8 +20,14 @@ RUN apk add --no-cache \
     && chmod a+rx /usr/local/bin/yt-dlp \
     && addgroup -S serba \
     && adduser -S -G serba serba \
-    && mkdir -p /data/downloads \
-    && chown -R serba:serba /data
+    && mkdir -p /data/downloads /data/.cache \
+    && chown -R serba:serba /data \
+    && printf '%s\n' \
+        '--js-runtimes node:/usr/bin/node' \
+        '--force-ipv4' \
+        '--socket-timeout 15' \
+        '--cache-dir /data/.cache' \
+        > /etc/yt-dlp.conf
 
 COPY --from=builder /out/serba-download /usr/local/bin/serba-download
 
@@ -30,6 +36,7 @@ WORKDIR /data
 
 ENV PORT=7000 \
     DOWNLOAD_DIR=/data/downloads \
+    XDG_CACHE_HOME=/data/.cache \
     FILE_TTL=30m \
     MAX_CONCURRENT=3
 
