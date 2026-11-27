@@ -66,6 +66,7 @@ func New(cfg config.Config, inspector Inspector, manager *downloader.Manager) *S
 	mux.HandleFunc("GET /api/jobs/{id}/file", s.handleDownloadFile)
 	mux.HandleFunc("DELETE /api/jobs/{id}", s.handleDeleteJob)
 	mux.HandleFunc("GET /api/stream", s.handleStreamDownload)
+	mux.HandleFunc("GET /api/stream/{filename}", s.handleStreamDownload)
 	mux.HandleFunc("GET /api/thumbnail", s.handleThumbnailProxy)
 
 	s.handler = recoverMiddleware(securityHeadersMiddleware(mux))

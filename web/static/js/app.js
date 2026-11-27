@@ -330,39 +330,50 @@
     const mediaURL = state.media.webpage_url || el.urlInput.value.trim();
     const title = state.media.title || 'serba-download';
     const ext = state.mode === 'audio' ? (state.quality === 'm4a' ? '.m4a' : '.mp3') : '.mp4';
-    const streamURL = buildStreamURL(mediaURL, state.mode, state.quality, title);
+    const cleanFilename = sanitizeClientFilename(title, ext);
+    const streamURL = buildStreamURL(mediaURL, state.mode, state.quality, title, cleanFilename);
 
     // Trigger native browser download synchronously on user click
     const a = document.createElement('a');
     a.href = streamURL;
-    a.download = title + ext;
+    a.download = cleanFilename;
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
     a.remove();
 
-    showInlineDirectDownload(title + ext, streamURL);
+    showInlineDirectDownload(cleanFilename, streamURL);
     recordClientHistory({
       id: 'client-' + Date.now(),
       platform: state.media.platform,
       title: title,
       mode: state.mode,
       quality: state.quality,
-      filename: title + ext,
+      filename: cleanFilename,
       streamURL: streamURL,
       created_at: new Date().toISOString(),
       direct: true,
     });
   });
 
-  function buildStreamURL(url, mode, quality, title) {
+  function sanitizeClientFilename(title, ext) {
+    const cleaned = (title || 'serba-download')
+      .replace(/[\/\\:*?"<>|]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/^[.\s]+|[.\s]+$/g, '')
+      .slice(0, 120)
+      .trim();
+    return (cleaned || 'serba-download') + ext;
+  }
+
+  function buildStreamURL(url, mode, quality, title, cleanFilename) {
     const params = new URLSearchParams({
       url: url,
       mode: mode,
       quality: quality,
       title: title || '',
     });
-    return '/api/stream?' + params.toString();
+    return '/api/stream/' + encodeURIComponent(cleanFilename) + '?' + params.toString();
   }
 
   function showInlineDirectDownload(filename, streamURL) {

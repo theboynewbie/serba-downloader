@@ -152,8 +152,8 @@ func TestStreamDownloadEndpoint(t *testing.T) {
 		t.Fatalf("expected 400 for invalid url, got %d", badRec.Code)
 	}
 
-	// Valid URL streams directly with video title in Content-Disposition
-	req := httptest.NewRequest(http.MethodGet, "/api/stream?url=https://www.youtube.com/watch?v=B0dHBemiP4E&mode=video&quality=720&title=GME+Sudah", nil)
+	// Valid URL streams directly with video title in Content-Disposition (including path filename & RFC 5987)
+	req := httptest.NewRequest(http.MethodGet, "/api/stream/GME%20-%20Sudah%20(Official%20Lyric%20Video).mp4?url=https://www.youtube.com/watch?v=B0dHBemiP4E&mode=video&quality=720&title=GME+-+Sudah+(Official+Lyric+Video)", nil)
 	rec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, req)
 
@@ -161,8 +161,11 @@ func TestStreamDownloadEndpoint(t *testing.T) {
 		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
 	disp := rec.Header().Get("Content-Disposition")
-	if !strings.Contains(disp, `filename="GME Sudah.mp4"`) {
+	if !strings.Contains(disp, `filename="GME - Sudah (Official Lyric Video).mp4"`) {
 		t.Fatalf("expected video title in Content-Disposition, got %q", disp)
+	}
+	if !strings.Contains(disp, `filename*=UTF-8''GME%20-%20Sudah%20%28Official%20Lyric%20Video%29.mp4`) {
+		t.Fatalf("expected RFC 5987 encoded parentheses in Content-Disposition, got %q", disp)
 	}
 	if rec.Body.String() != "mp4-bytes" {
 		t.Fatalf("unexpected stream body: %q", rec.Body.String())

@@ -173,7 +173,7 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	safeName := sanitizeFilename(job.Filename)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, safeName))
+	w.Header().Set("Content-Disposition", formatContentDisposition(safeName, safeName))
 	http.ServeFile(w, r, cleanPath)
 }
 
@@ -239,7 +239,7 @@ func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
 
 	asciiName, utf8Name := downloader.BuildDownloadFilename(title, res.Ext)
 	w.Header().Set("Content-Type", res.ContentType)
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiName, url.PathEscape(utf8Name)))
+	w.Header().Set("Content-Disposition", formatContentDisposition(asciiName, utf8Name))
 	if res.ContentLength > 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
 	}
@@ -367,4 +367,39 @@ func sanitizeFilename(name string) string {
 		return "download"
 	}
 	return cleaned
+}
+
+func formatContentDisposition(asciiName, utf8Name string) string {
+	safeASCII := strings.NewReplacer(`"`, "", "\r", "", "\n", "", "\\", "_").Replace(asciiName)
+	return fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, safeASCII, encodeRFC5987(utf8Name))
+}
+
+// encodeRFC5987 percent-encodes all bytes except RFC 5987 attr-char.
+func encodeRFC5987(s string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s) * 2)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if isRFC5987AttrChar(c) {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hexDigits[c>>4])
+			b.WriteByte(hexDigits[c&0x0F])
+		}
+	}
+	return b.String()
+}
+
+func isRFC5987AttrChar(c byte) bool {
+	if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '&', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	default:
+		return false
+	}
 }
