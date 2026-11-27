@@ -61,7 +61,7 @@ func Detect(rawURL string) (Platform, string, error) {
 
 	switch {
 	case isYouTubeHost(host):
-		return YouTube, parsed.String(), nil
+		return YouTube, normalizeYouTubeURL(parsed), nil
 	case isInstagramHost(host):
 		return Instagram, parsed.String(), nil
 	case isTikTokHost(host):
@@ -71,6 +71,46 @@ func Detect(rawURL string) (Platform, string, error) {
 	default:
 		return "", "", fmt.Errorf("%w: %s", ErrUnsupportedDomain, host)
 	}
+}
+
+func normalizeYouTubeURL(u *url.URL) string {
+	copyURL := *u
+	q := copyURL.Query()
+	if q.Get("v") != "" {
+		q.Del("list")
+		q.Del("index")
+		q.Del("start_radio")
+		q.Del("pp")
+		copyURL.RawQuery = q.Encode()
+	}
+	return copyURL.String()
+}
+
+// ExtractYouTubeID returns the 11-char (or general) YouTube video ID if present.
+func ExtractYouTubeID(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	host := stripSubdomainPrefixes(strings.ToLower(u.Hostname()))
+	if !isYouTubeHost(host) {
+		return ""
+	}
+	if host == "youtu.be" {
+		id := strings.Trim(u.Path, "/")
+		if i := strings.IndexByte(id, '/'); i >= 0 {
+			id = id[:i]
+		}
+		return id
+	}
+	if v := u.Query().Get("v"); v != "" {
+		return v
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) >= 2 && (parts[0] == "shorts" || parts[0] == "embed" || parts[0] == "live") {
+		return parts[1]
+	}
+	return ""
 }
 
 func stripSubdomainPrefixes(host string) string {

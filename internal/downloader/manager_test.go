@@ -47,6 +47,24 @@ func TestEngineInspectCache(t *testing.T) {
 	}
 }
 
+func TestBuildDownloadFilename(t *testing.T) {
+	ascii, utf8 := BuildDownloadFilename(`GME - Sudah: (Official Lyric Video) / 4K?`, ".mp4")
+	if utf8 != "GME - Sudah (Official Lyric Video) 4K.mp4" {
+		t.Fatalf("unexpected utf8 filename: %q", utf8)
+	}
+	if ascii != utf8 {
+		t.Fatalf("unexpected ascii filename: %q", ascii)
+	}
+
+	ascii2, utf82 := BuildDownloadFilename("日本語タイトル", ".mp3")
+	if utf82 != "日本語タイトル.mp3" {
+		t.Fatalf("unexpected non-ascii filename: %q", utf82)
+	}
+	if ascii2 != "serba-download.mp3" {
+		t.Fatalf("expected fallback ascii name, got %q", ascii2)
+	}
+}
+
 func TestExtractFinalFilePath(t *testing.T) {
 	line := "SERBA_FILE:/data/downloads/abc/My Video.mp4"
 	fp, ok := ExtractFinalFilePath(line)

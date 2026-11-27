@@ -120,3 +120,31 @@ func TestDetect(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeYouTubeAndExtractID(t *testing.T) {
+	plat, norm, err := Detect("https://www.youtube.com/watch?v=B0dHBemiP4E&list=RDB0dHBemiP4E&start_radio=1")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if plat != YouTube {
+		t.Fatalf("expected youtube, got %s", plat)
+	}
+	if norm != "https://www.youtube.com/watch?v=B0dHBemiP4E" {
+		t.Fatalf("expected playlist params stripped, got %q", norm)
+	}
+
+	idCases := []struct {
+		url  string
+		want string
+	}{
+		{"https://www.youtube.com/watch?v=B0dHBemiP4E", "B0dHBemiP4E"},
+		{"https://youtu.be/dQw4w9WgXcQ?si=abc", "dQw4w9WgXcQ"},
+		{"https://youtube.com/shorts/xyz123", "xyz123"},
+		{"https://instagram.com/reel/abc", ""},
+	}
+	for _, tc := range idCases {
+		if got := ExtractYouTubeID(tc.url); got != tc.want {
+			t.Fatalf("ExtractYouTubeID(%q) = %q, want %q", tc.url, got, tc.want)
+		}
+	}
+}

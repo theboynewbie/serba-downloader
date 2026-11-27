@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/theboynewbie/serba-downloader/internal/config"
 	"github.com/theboynewbie/serba-downloader/internal/platform"
@@ -33,15 +36,19 @@ type cachedInspect struct {
 
 // Engine wraps yt-dlp and ffmpeg execution.
 type Engine struct {
-	cfg     config.Config
-	cacheMu sync.RWMutex
-	cache   map[string]cachedInspect
+	cfg        config.Config
+	httpClient *http.Client
+	cacheMu    sync.RWMutex
+	cache      map[string]cachedInspect
 }
 
 // NewEngine creates a downloader Engine using the given configuration.
 func NewEngine(cfg config.Config) *Engine {
 	return &Engine{
-		cfg:   cfg,
+		cfg: cfg,
+		httpClient: &http.Client{
+			Timeout: 5 * time.Second,
+		},
 		cache: make(map[string]cachedInspect),
 	}
 }
@@ -92,6 +99,11 @@ func (e *Engine) Inspect(ctx context.Context, rawURL string) (*MediaInfo, error)
 
 	if cached := e.getCachedInspect(normalizedURL); cached != nil {
 		return cached, nil
+	}
+
+	if fastInfo, ok := e.inspectFast(ctx, plat, normalizedURL); ok {
+		e.setCachedInspect(normalizedURL, fastInfo)
+		return fastInfo, nil
 	}
 
 	inspectCtx, cancel := context.WithTimeout(ctx, e.cfg.MaxInspectTimeout)
@@ -173,6 +185,341 @@ func (e *Engine) setCachedInspect(key string, info *MediaInfo) {
 		expiresAt: time.Now().Add(inspectTTL),
 	}
 	e.cacheMu.Unlock()
+}
+
+type oEmbedResponse struct {
+	Title        string `json:"title"`
+	AuthorName   string `json:"author_name"`
+	ThumbnailURL string `json:"thumbnail_url"`
+}
+
+func (e *Engine) inspectFast(ctx context.Context, plat platform.Platform, normalizedURL string) (*MediaInfo, bool) {
+	if e.httpClient == nil {
+		return nil, false
+	}
+
+	switch plat {
+	case platform.YouTube:
+		vid := platform.ExtractYouTubeID(normalizedURL)
+		if vid == "" {
+			return nil, false
+		}
+		watchURL := "https://www.youtube.com/watch?v=" + url.QueryEscape(vid)
+		endpoint := "https://www.youtube.com/oembed?url=" + url.QueryEscape(watchURL) + "&format=json"
+		oe, ok := e.fetchOEmbed(ctx, endpoint)
+		if !ok || strings.TrimSpace(oe.Title) == "" {
+			return nil, false
+		}
+		thumb := firstNonEmpty(oe.ThumbnailURL, fmt.Sprintf("https://i.ytimg.com/vi/%s/hqdefault.jpg", vid))
+		return &MediaInfo{
+			ID:           vid,
+			Title:        strings.TrimSpace(oe.Title),
+			Uploader:     strings.TrimSpace(oe.AuthorName),
+			Thumbnail:    thumb,
+			Platform:     platform.YouTube,
+			WebpageURL:   watchURL,
+			VideoFormats: defaultYouTubeVideoFormats(),
+			AudioFormats: defaultAudioFormats(),
+		}, true
+
+	case platform.TikTok:
+		endpoint := "https://www.tiktok.com/oembed?url=" + url.QueryEscape(normalizedURL)
+		oe, ok := e.fetchOEmbed(ctx, endpoint)
+		if !ok || strings.TrimSpace(oe.Title) == "" {
+			return nil, false
+		}
+		return &MediaInfo{
+			Title:      strings.TrimSpace(oe.Title),
+			Uploader:   strings.TrimSpace(oe.AuthorName),
+			Thumbnail:  oe.ThumbnailURL,
+			Platform:   platform.TikTok,
+			WebpageURL: normalizedURL,
+			VideoFormats: []FormatOption{
+				{ID: "best", Label: "Kualitas Terbaik", Quality: "best", Container: "MP4", Mode: "video"},
+			},
+			AudioFormats: defaultAudioFormats(),
+		}, true
+	}
+
+	return nil, false
+}
+
+func (e *Engine) fetchOEmbed(ctx context.Context, endpoint string) (oEmbedResponse, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return oEmbedResponse{}, false
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; SerbaDownload/1.0)")
+
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		return oEmbedResponse{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return oEmbedResponse{}, false
+	}
+
+	var out oEmbedResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&out); err != nil {
+		return oEmbedResponse{}, false
+	}
+	return out, true
+}
+
+func defaultYouTubeVideoFormats() []FormatOption {
+	return []FormatOption{
+		{ID: "best", Label: "Kualitas Terbaik", Quality: "best", Container: "MP4", Mode: "video"},
+		{ID: "1080", Label: "1080p Full HD", Quality: "1080", Container: "MP4", Resolution: "1920x1080", Mode: "video"},
+		{ID: "720", Label: "720p HD", Quality: "720", Container: "MP4", Resolution: "1280x720", Mode: "video"},
+		{ID: "480", Label: "480p SD", Quality: "480", Container: "MP4", Resolution: "854x480", Mode: "video"},
+		{ID: "360", Label: "360p Compact", Quality: "360", Container: "MP4", Resolution: "640x360", Mode: "video"},
+	}
+}
+
+type streamReadCloser struct {
+	io.Reader
+	closeFn func() error
+}
+
+func (s *streamReadCloser) Close() error {
+	if s.closeFn != nil {
+		return s.closeFn()
+	}
+	return nil
+}
+
+// StreamDownload streams the requested media directly to stdout/ffmpeg without saving to disk.
+func (e *Engine) StreamDownload(ctx context.Context, rawURL, mode, quality string) (io.ReadCloser, string, string, error) {
+	_, normalizedURL, err := platform.Detect(rawURL)
+	if err != nil {
+		return nil, "", "", err
+	}
+
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "audio" {
+		return e.streamAudio(ctx, normalizedURL, quality)
+	}
+	return e.streamVideo(ctx, normalizedURL, quality)
+}
+
+func (e *Engine) streamAudio(ctx context.Context, normalizedURL, quality string) (io.ReadCloser, string, string, error) {
+	ytArgs := []string{
+		"--no-playlist",
+		"--no-warnings",
+		"--force-ipv4",
+		"--socket-timeout", "15",
+		"-f", "ba[ext=m4a]/ba/b",
+		"-o", "-",
+	}
+	ytArgs = e.appendCookieArgs(ytArgs)
+	ytArgs = append(ytArgs, "--", normalizedURL)
+
+	var ffArgs []string
+	var contentType, ext string
+	switch quality {
+	case "m4a":
+		ffArgs = []string{"-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"}
+		contentType, ext = "audio/mp4", ".m4a"
+	case "mp3-192":
+		ffArgs = []string{"-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn", "-f", "mp3", "-b:a", "192k", "pipe:1"}
+		contentType, ext = "audio/mpeg", ".mp3"
+	default:
+		ffArgs = []string{"-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn", "-f", "mp3", "-b:a", "320k", "pipe:1"}
+		contentType, ext = "audio/mpeg", ".mp3"
+	}
+
+	ytCmd := exec.CommandContext(ctx, e.cfg.YtDlpPath, ytArgs...)
+	ytOut, err := ytCmd.StdoutPipe()
+	if err != nil {
+		return nil, "", "", err
+	}
+
+	ffCmd := exec.CommandContext(ctx, e.cfg.FFmpegPath, ffArgs...)
+	ffCmd.Stdin = ytOut
+	ffOut, err := ffCmd.StdoutPipe()
+	if err != nil {
+		return nil, "", "", err
+	}
+
+	if err := ytCmd.Start(); err != nil {
+		return nil, "", "", fmt.Errorf("gagal memulai yt-dlp: %w", err)
+	}
+	if err := ffCmd.Start(); err != nil {
+		_ = ytCmd.Process.Kill()
+		_ = ytCmd.Wait()
+		return nil, "", "", fmt.Errorf("gagal memulai ffmpeg: %w", err)
+	}
+	_ = ytOut.Close()
+
+	closer := func() error {
+		_ = ffOut.Close()
+		if ffCmd.Process != nil {
+			_ = ffCmd.Process.Kill()
+		}
+		if ytCmd.Process != nil {
+			_ = ytCmd.Process.Kill()
+		}
+		_ = ffCmd.Wait()
+		_ = ytCmd.Wait()
+		return nil
+	}
+
+	return &streamReadCloser{Reader: ffOut, closeFn: closer}, contentType, ext, nil
+}
+
+func (e *Engine) streamVideo(ctx context.Context, normalizedURL, quality string) (io.ReadCloser, string, string, error) {
+	selector := videoFormatSelector(quality)
+	resolveArgs := []string{
+		"--no-playlist",
+		"--no-warnings",
+		"--force-ipv4",
+		"--socket-timeout", "15",
+		"-g",
+		"-f", selector,
+	}
+	resolveArgs = e.appendCookieArgs(resolveArgs)
+	resolveArgs = append(resolveArgs, "--", normalizedURL)
+
+	resolveCtx, cancel := context.WithTimeout(ctx, e.cfg.MaxInspectTimeout)
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	resolveCmd := exec.CommandContext(resolveCtx, e.cfg.YtDlpPath, resolveArgs...)
+	resolveCmd.Stdout = &stdout
+	resolveCmd.Stderr = &stderr
+	if err := resolveCmd.Run(); err != nil {
+		return nil, "", "", errors.New(friendlyYtDlpError(stderr.String(), err))
+	}
+
+	var urls []string
+	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+		if u := strings.TrimSpace(line); u != "" {
+			urls = append(urls, u)
+		}
+	}
+
+	if len(urls) >= 2 {
+		ffArgs := []string{
+			"-hide_banner", "-loglevel", "error",
+			"-i", urls[0],
+			"-i", urls[1],
+			"-map", "0:v:0",
+			"-map", "1:a:0",
+			"-c:v", "copy",
+			"-c:a", "aac",
+			"-movflags", "frag_keyframe+empty_moov",
+			"-f", "mp4",
+			"pipe:1",
+		}
+		ffCmd := exec.CommandContext(ctx, e.cfg.FFmpegPath, ffArgs...)
+		ffOut, err := ffCmd.StdoutPipe()
+		if err != nil {
+			return nil, "", "", err
+		}
+		if err := ffCmd.Start(); err != nil {
+			return nil, "", "", fmt.Errorf("gagal memulai ffmpeg: %w", err)
+		}
+		closer := func() error {
+			_ = ffOut.Close()
+			if ffCmd.Process != nil {
+				_ = ffCmd.Process.Kill()
+			}
+			_ = ffCmd.Wait()
+			return nil
+		}
+		return &streamReadCloser{Reader: ffOut, closeFn: closer}, "video/mp4", ".mp4", nil
+	}
+
+	// Single-stream (progressive MP4 or direct): pipe through yt-dlp -o - so cookies/headers apply.
+	ytArgs := []string{
+		"--no-playlist",
+		"--no-warnings",
+		"--force-ipv4",
+		"--socket-timeout", "15",
+		"-f", selector,
+		"-o", "-",
+	}
+	ytArgs = e.appendCookieArgs(ytArgs)
+	ytArgs = append(ytArgs, "--", normalizedURL)
+
+	ytCmd := exec.CommandContext(ctx, e.cfg.YtDlpPath, ytArgs...)
+	ytOut, err := ytCmd.StdoutPipe()
+	if err != nil {
+		return nil, "", "", err
+	}
+	if err := ytCmd.Start(); err != nil {
+		return nil, "", "", fmt.Errorf("gagal memulai yt-dlp: %w", err)
+	}
+	closer := func() error {
+		_ = ytOut.Close()
+		if ytCmd.Process != nil {
+			_ = ytCmd.Process.Kill()
+		}
+		_ = ytCmd.Wait()
+		return nil
+	}
+	return &streamReadCloser{Reader: ytOut, closeFn: closer}, "video/mp4", ".mp4", nil
+}
+
+func videoFormatSelector(quality string) string {
+	height, err := strconv.Atoi(quality)
+	if err == nil && height > 0 {
+		return fmt.Sprintf(
+			"bv*[height<=%d][ext=mp4]+ba[ext=m4a]/b[height<=%d][ext=mp4]/bv*[height<=%d]+ba/b[height<=%d]",
+			height, height, height, height,
+		)
+	}
+	return "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+}
+
+// BuildDownloadFilename sanitizes a video title and returns ASCII fallback + UTF-8 filename with extension.
+func BuildDownloadFilename(title, ext string) (asciiName, utf8Name string) {
+	if ext != "" && !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		switch r {
+		case '/', '\\', ':', '*', '?', '"', '<', '>', '|':
+			return ' '
+		default:
+			return r
+		}
+	}, title)
+
+	fields := strings.Fields(cleaned)
+	base := strings.Join(fields, " ")
+	base = strings.Trim(base, ". ")
+	if base == "" {
+		base = "serba-download"
+	}
+	runes := []rune(base)
+	if len(runes) > 120 {
+		base = strings.TrimSpace(string(runes[:120]))
+	}
+	utf8Name = base + ext
+
+	var asciiBuf strings.Builder
+	for _, r := range base {
+		if r >= 32 && r <= 126 {
+			asciiBuf.WriteRune(r)
+		} else if unicode.IsSpace(r) {
+			asciiBuf.WriteByte(' ')
+		}
+	}
+	asciiBase := strings.Join(strings.Fields(asciiBuf.String()), " ")
+	asciiBase = strings.Trim(asciiBase, ". ")
+	if asciiBase == "" {
+		asciiBase = "serba-download"
+	}
+	asciiName = asciiBase + ext
+	return asciiName, utf8Name
 }
 
 // Download runs yt-dlp to download and optionally convert the media into targetDir.

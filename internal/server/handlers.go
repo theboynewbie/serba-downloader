@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/theboynewbie/serba-downloader/internal/downloader"
+	"github.com/theboynewbie/serba-downloader/internal/platform"
 	"github.com/theboynewbie/serba-downloader/web"
 )
 
@@ -186,6 +187,73 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	rawURL := strings.TrimSpace(q.Get("url"))
+	mode := strings.ToLower(strings.TrimSpace(q.Get("mode")))
+	if mode != "audio" {
+		mode = "video"
+	}
+	quality := strings.TrimSpace(q.Get("quality"))
+	if quality == "" {
+		if mode == "audio" {
+			quality = "mp3-320"
+		} else {
+			quality = "best"
+		}
+	}
+	title := strings.TrimSpace(q.Get("title"))
+
+	plat, normalizedURL, err := platform.Detect(rawURL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if title == "" {
+		if info, inspectErr := s.inspector.Inspect(r.Context(), normalizedURL); inspectErr == nil && info != nil {
+			title = info.Title
+		}
+		if title == "" {
+			title = string(plat) + "-media"
+		}
+	}
+
+	stream, contentType, ext, err := s.inspector.StreamDownload(r.Context(), normalizedURL, mode, quality)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	defer stream.Close()
+
+	// Read first chunk before committing response headers so startup errors return clean JSON.
+	buf := make([]byte, 16*1024)
+	n, readErr := stream.Read(buf)
+	if n == 0 && readErr != nil {
+		writeError(w, http.StatusBadGateway, "gagal memulai streaming media dari platform")
+		return
+	}
+
+	asciiName, utf8Name := downloader.BuildDownloadFilename(title, ext)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiName, url.PathEscape(utf8Name)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	if n > 0 {
+		if _, err := w.Write(buf[:n]); err != nil {
+			return
+		}
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+	if readErr == nil {
+		_, _ = io.Copy(w, stream)
+	}
 }
 
 func (s *Server) handleThumbnailProxy(w http.ResponseWriter, r *http.Request) {

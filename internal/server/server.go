@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -14,10 +15,11 @@ import (
 
 const AppVersion = "1.0.0"
 
-// Inspector abstracts metadata inspection and health checks for testability.
+// Inspector abstracts metadata inspection, health checks, and direct streaming for testability.
 type Inspector interface {
 	Inspect(ctx context.Context, rawURL string) (*downloader.MediaInfo, error)
 	CheckHealth(ctx context.Context) (string, bool, error)
+	StreamDownload(ctx context.Context, rawURL, mode, quality string) (io.ReadCloser, string, string, error)
 }
 
 // Server serves the web UI and JSON/SSE API.
@@ -57,6 +59,7 @@ func New(cfg config.Config, inspector Inspector, manager *downloader.Manager) *S
 	mux.HandleFunc("GET /api/jobs/{id}/events", s.handleJobEvents)
 	mux.HandleFunc("GET /api/jobs/{id}/file", s.handleDownloadFile)
 	mux.HandleFunc("DELETE /api/jobs/{id}", s.handleDeleteJob)
+	mux.HandleFunc("GET /api/stream", s.handleStreamDownload)
 	mux.HandleFunc("GET /api/thumbnail", s.handleThumbnailProxy)
 
 	s.handler = recoverMiddleware(securityHeadersMiddleware(mux))

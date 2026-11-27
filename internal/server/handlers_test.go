@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,6 +38,13 @@ func (fakeInspector) Inspect(_ context.Context, rawURL string) (*downloader.Medi
 
 func (fakeInspector) CheckHealth(_ context.Context) (string, bool, error) {
 	return "2026.01.01", true, nil
+}
+
+func (fakeInspector) StreamDownload(_ context.Context, _ string, mode, _ string) (io.ReadCloser, string, string, error) {
+	if mode == "audio" {
+		return io.NopCloser(strings.NewReader("mp3-bytes")), "audio/mpeg", ".mp3", nil
+	}
+	return io.NopCloser(strings.NewReader("mp4-bytes")), "video/mp4", ".mp4", nil
 }
 
 type fakeRunner struct{}
@@ -120,5 +129,33 @@ func TestThumbnailProxySSRFProtection(t *testing.T) {
 		if rec.Code != http.StatusBadRequest && rec.Code != http.StatusForbidden {
 			t.Fatalf("expected 400 or 403 for %q, got %d", target, rec.Code)
 		}
+	}
+}
+
+func TestStreamDownloadEndpoint(t *testing.T) {
+	srv := newTestServer(t)
+
+	// Invalid URL should fail with 400
+	badReq := httptest.NewRequest(http.MethodGet, "/api/stream?url=https://example.com/v", nil)
+	badRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid url, got %d", badRec.Code)
+	}
+
+	// Valid URL streams directly with video title in Content-Disposition
+	req := httptest.NewRequest(http.MethodGet, "/api/stream?url=https://www.youtube.com/watch?v=B0dHBemiP4E&mode=video&quality=720&title=GME+Sudah", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	disp := rec.Header().Get("Content-Disposition")
+	if !strings.Contains(disp, `filename="GME Sudah.mp4"`) {
+		t.Fatalf("expected video title in Content-Disposition, got %q", disp)
+	}
+	if rec.Body.String() != "mp4-bytes" {
+		t.Fatalf("unexpected stream body: %q", rec.Body.String())
 	}
 }

@@ -236,7 +236,12 @@
     el.mediaTitle.textContent = info.title || 'Media';
     el.mediaPlatform.textContent = (info.platform || '').toUpperCase();
     el.mediaUploader.textContent = info.uploader || '';
-    el.mediaDuration.textContent = info.duration_text || '0:00';
+    if (info.duration && info.duration > 0) {
+      el.mediaDuration.textContent = info.duration_text || '0:00';
+      el.mediaDuration.classList.remove('hidden');
+    } else {
+      el.mediaDuration.classList.add('hidden');
+    }
 
     if (info.thumbnail) {
       el.thumbFallback.classList.add('hidden');
@@ -318,38 +323,79 @@
     });
   }
 
-  // Start Download
-  el.downloadBtn.addEventListener('click', async () => {
+  // Start Direct Browser Client Download
+  el.downloadBtn.addEventListener('click', () => {
     if (!state.media) return;
-    el.downloadBtn.disabled = true;
-    el.downloadBtn.querySelector('.btn-label').textContent = 'Memulai Unduhan...';
 
-    try {
-      const res = await fetch('/api/downloads', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          url: state.media.webpage_url || el.urlInput.value.trim(),
-          mode: state.mode,
-          quality: state.quality,
-          title: state.media.title,
-          thumbnail: state.media.thumbnail,
-        }),
-      });
-      const job = await res.json();
-      if (!res.ok) {
-        throw new Error(job.error || 'Gagal memulai unduhan.');
-      }
-      state.activeInspectorJobID = job.id;
-      upsertJob(job);
-      watchJob(job.id);
-    } catch (err) {
-      showError(err.message);
-    } finally {
-      el.downloadBtn.disabled = false;
-      el.downloadBtn.querySelector('.btn-label').textContent = 'Mulai Unduh';
-    }
+    const mediaURL = state.media.webpage_url || el.urlInput.value.trim();
+    const title = state.media.title || 'serba-download';
+    const ext = state.mode === 'audio' ? (state.quality === 'm4a' ? '.m4a' : '.mp3') : '.mp4';
+    const streamURL = buildStreamURL(mediaURL, state.mode, state.quality, title);
+
+    // Trigger native browser download synchronously on user click
+    const a = document.createElement('a');
+    a.href = streamURL;
+    a.download = title + ext;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+
+    showInlineDirectDownload(title + ext, streamURL);
+    recordClientHistory({
+      id: 'client-' + Date.now(),
+      platform: state.media.platform,
+      title: title,
+      mode: state.mode,
+      quality: state.quality,
+      filename: title + ext,
+      streamURL: streamURL,
+      created_at: new Date().toISOString(),
+      direct: true,
+    });
   });
+
+  function buildStreamURL(url, mode, quality, title) {
+    const params = new URLSearchParams({
+      url: url,
+      mode: mode,
+      quality: quality,
+      title: title || '',
+    });
+    return '/api/stream?' + params.toString();
+  }
+
+  function showInlineDirectDownload(filename, streamURL) {
+    el.inlineDownload.classList.remove('hidden');
+    el.inlineDownload.innerHTML = '';
+
+    const head = document.createElement('div');
+    head.className = 'inline-dl-head mono';
+    const stage = document.createElement('span');
+    stage.textContent = 'Mengunduh langsung di browser...';
+    const badge = document.createElement('span');
+    badge.textContent = 'DIRECT';
+    head.append(stage, badge);
+
+    const actions = document.createElement('div');
+    actions.className = 'inline-dl-actions';
+    const name = document.createElement('span');
+    name.className = 'uploader-text mono';
+    name.textContent = filename;
+    const link = document.createElement('a');
+    link.className = 'btn-sm save';
+    link.href = streamURL;
+    link.download = filename;
+    link.textContent = 'Unduh Ulang';
+    actions.append(name, link);
+
+    el.inlineDownload.append(head, actions);
+  }
+
+  function recordClientHistory(entry) {
+    state.jobs.set(entry.id, entry);
+    renderJobs();
+  }
 
   function upsertJob(job) {
     state.jobs.set(job.id, job);
@@ -517,7 +563,14 @@
       const actions = document.createElement('div');
       actions.className = 'job-actions';
 
-      if (job.status === 'completed') {
+      if (job.direct) {
+        const saveLink = document.createElement('a');
+        saveLink.className = 'btn-sm save';
+        saveLink.href = job.streamURL;
+        saveLink.download = job.filename || 'download';
+        saveLink.textContent = 'Unduh Lagi';
+        actions.appendChild(saveLink);
+      } else if (job.status === 'completed') {
         const saveLink = document.createElement('a');
         saveLink.className = 'btn-sm save';
         saveLink.href = '/api/jobs/' + encodeURIComponent(job.id) + '/file';
@@ -533,6 +586,19 @@
       actions.appendChild(delBtn);
 
       top.append(info, actions);
+
+      if (job.direct) {
+        const telemetry = document.createElement('div');
+        telemetry.className = 'job-telemetry mono';
+        const stage = document.createElement('span');
+        stage.textContent = job.filename || 'Direct stream';
+        const stats = document.createElement('span');
+        stats.textContent = 'Dikirim ke browser';
+        telemetry.append(stage, stats);
+        row.append(top, telemetry);
+        el.jobList.appendChild(row);
+        return;
+      }
 
       const track = document.createElement('div');
       track.className = 'progress-track';
