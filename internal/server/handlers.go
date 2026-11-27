@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -221,24 +222,27 @@ func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	stream, contentType, ext, err := s.inspector.StreamDownload(r.Context(), normalizedURL, mode, quality)
+	res, err := s.inspector.StreamDownload(r.Context(), normalizedURL, mode, quality)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	defer stream.Close()
+	defer res.Body.Close()
 
 	// Read first chunk before committing response headers so startup errors return clean JSON.
 	buf := make([]byte, 16*1024)
-	n, readErr := stream.Read(buf)
+	n, readErr := res.Body.Read(buf)
 	if n == 0 && readErr != nil {
 		writeError(w, http.StatusBadGateway, "gagal memulai streaming media dari platform")
 		return
 	}
 
-	asciiName, utf8Name := downloader.BuildDownloadFilename(title, ext)
-	w.Header().Set("Content-Type", contentType)
+	asciiName, utf8Name := downloader.BuildDownloadFilename(title, res.Ext)
+	w.Header().Set("Content-Type", res.ContentType)
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiName, url.PathEscape(utf8Name)))
+	if res.ContentLength > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
@@ -252,7 +256,7 @@ func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if readErr == nil {
-		_, _ = io.Copy(w, stream)
+		_, _ = io.Copy(w, res.Body)
 	}
 }
 

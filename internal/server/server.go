@@ -2,9 +2,9 @@ package server
 
 import (
 	"context"
-	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"time"
 
@@ -19,7 +19,7 @@ const AppVersion = "1.0.0"
 type Inspector interface {
 	Inspect(ctx context.Context, rawURL string) (*downloader.MediaInfo, error)
 	CheckHealth(ctx context.Context) (string, bool, error)
-	StreamDownload(ctx context.Context, rawURL, mode, quality string) (io.ReadCloser, string, string, error)
+	StreamDownload(ctx context.Context, rawURL, mode, quality string) (*downloader.StreamResult, error)
 }
 
 // Server serves the web UI and JSON/SSE API.
@@ -33,12 +33,18 @@ type Server struct {
 
 // New constructs a configured HTTP Server.
 func New(cfg config.Config, inspector Inspector, manager *downloader.Manager) *Server {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	s := &Server{
 		cfg:       cfg,
 		inspector: inspector,
 		manager:   manager,
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+					return dialer.DialContext(ctx, "tcp4", addr)
+				},
+			},
 		},
 	}
 
@@ -73,7 +79,7 @@ func (s *Server) Handler() http.Handler {
 
 func withCacheControl(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.Header().Set("Cache-Control", "no-cache")
 		next.ServeHTTP(w, r)
 	})
 }

@@ -40,11 +40,20 @@ func (fakeInspector) CheckHealth(_ context.Context) (string, bool, error) {
 	return "2026.01.01", true, nil
 }
 
-func (fakeInspector) StreamDownload(_ context.Context, _ string, mode, _ string) (io.ReadCloser, string, string, error) {
+func (fakeInspector) StreamDownload(_ context.Context, _ string, mode, _ string) (*downloader.StreamResult, error) {
 	if mode == "audio" {
-		return io.NopCloser(strings.NewReader("mp3-bytes")), "audio/mpeg", ".mp3", nil
+		return &downloader.StreamResult{
+			Body:        io.NopCloser(strings.NewReader("mp3-bytes")),
+			ContentType: "audio/mpeg",
+			Ext:         ".mp3",
+		}, nil
 	}
-	return io.NopCloser(strings.NewReader("mp4-bytes")), "video/mp4", ".mp4", nil
+	return &downloader.StreamResult{
+		Body:          io.NopCloser(strings.NewReader("mp4-bytes")),
+		ContentType:   "video/mp4",
+		Ext:           ".mp4",
+		ContentLength: 9,
+	}, nil
 }
 
 type fakeRunner struct{}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -34,22 +35,57 @@ type cachedInspect struct {
 	expiresAt time.Time
 }
 
+type cachedStreamURLs struct {
+	urls      []string
+	expiresAt time.Time
+}
+
+type inflightCall struct {
+	done chan struct{}
+	urls []string
+	err  error
+}
+
+// StreamResult carries an open media stream and HTTP response metadata.
+type StreamResult struct {
+	Body          io.ReadCloser
+	ContentType   string
+	Ext           string
+	ContentLength int64
+}
+
 // Engine wraps yt-dlp and ffmpeg execution.
 type Engine struct {
-	cfg        config.Config
-	httpClient *http.Client
-	cacheMu    sync.RWMutex
-	cache      map[string]cachedInspect
+	cfg         config.Config
+	httpClient  *http.Client
+	streamHTTP  *http.Client
+	cacheMu     sync.RWMutex
+	cache       map[string]cachedInspect
+	streamMu    sync.Mutex
+	streamCache map[string]cachedStreamURLs
+	inflight    map[string]*inflightCall
 }
 
 // NewEngine creates a downloader Engine using the given configuration.
 func NewEngine(cfg config.Config) *Engine {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	ipv4Transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "tcp4", addr)
+		},
+	}
 	return &Engine{
 		cfg: cfg,
 		httpClient: &http.Client{
-			Timeout: 5 * time.Second,
+			Timeout:   5 * time.Second,
+			Transport: ipv4Transport,
 		},
-		cache: make(map[string]cachedInspect),
+		streamHTTP: &http.Client{
+			Transport: ipv4Transport,
+		},
+		cache:       make(map[string]cachedInspect),
+		streamCache: make(map[string]cachedStreamURLs),
+		inflight:    make(map[string]*inflightCall),
 	}
 }
 
@@ -103,6 +139,7 @@ func (e *Engine) Inspect(ctx context.Context, rawURL string) (*MediaInfo, error)
 
 	if fastInfo, ok := e.inspectFast(ctx, plat, normalizedURL); ok {
 		e.setCachedInspect(normalizedURL, fastInfo)
+		go e.prewarmStream(normalizedURL)
 		return fastInfo, nil
 	}
 
@@ -292,11 +329,11 @@ func (s *streamReadCloser) Close() error {
 	return nil
 }
 
-// StreamDownload streams the requested media directly to stdout/ffmpeg without saving to disk.
-func (e *Engine) StreamDownload(ctx context.Context, rawURL, mode, quality string) (io.ReadCloser, string, string, error) {
+// StreamDownload streams the requested media directly to the client without saving to disk.
+func (e *Engine) StreamDownload(ctx context.Context, rawURL, mode, quality string) (*StreamResult, error) {
 	_, normalizedURL, err := platform.Detect(rawURL)
 	if err != nil {
-		return nil, "", "", err
+		return nil, err
 	}
 
 	mode = strings.ToLower(strings.TrimSpace(mode))
@@ -306,78 +343,74 @@ func (e *Engine) StreamDownload(ctx context.Context, rawURL, mode, quality strin
 	return e.streamVideo(ctx, normalizedURL, quality)
 }
 
-func (e *Engine) streamAudio(ctx context.Context, normalizedURL, quality string) (io.ReadCloser, string, string, error) {
-	ytArgs := []string{
-		"--no-playlist",
-		"--no-warnings",
-		"--force-ipv4",
-		"--socket-timeout", "15",
-		"-f", "ba[ext=m4a]/ba/b",
-		"-o", "-",
-	}
-	ytArgs = e.appendCookieArgs(ytArgs)
-	ytArgs = append(ytArgs, "--", normalizedURL)
-
-	var ffArgs []string
-	var contentType, ext string
-	switch quality {
-	case "m4a":
-		ffArgs = []string{"-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"}
-		contentType, ext = "audio/mp4", ".m4a"
-	case "mp3-192":
-		ffArgs = []string{"-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn", "-f", "mp3", "-b:a", "192k", "pipe:1"}
-		contentType, ext = "audio/mpeg", ".mp3"
-	default:
-		ffArgs = []string{"-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-vn", "-f", "mp3", "-b:a", "320k", "pipe:1"}
-		contentType, ext = "audio/mpeg", ".mp3"
-	}
-
-	ytCmd := exec.CommandContext(ctx, e.cfg.YtDlpPath, ytArgs...)
-	ytOut, err := ytCmd.StdoutPipe()
-	if err != nil {
-		return nil, "", "", err
-	}
-
-	ffCmd := exec.CommandContext(ctx, e.cfg.FFmpegPath, ffArgs...)
-	ffCmd.Stdin = ytOut
-	ffOut, err := ffCmd.StdoutPipe()
-	if err != nil {
-		return nil, "", "", err
-	}
-
-	if err := ytCmd.Start(); err != nil {
-		return nil, "", "", fmt.Errorf("gagal memulai yt-dlp: %w", err)
-	}
-	if err := ffCmd.Start(); err != nil {
-		_ = ytCmd.Process.Kill()
-		_ = ytCmd.Wait()
-		return nil, "", "", fmt.Errorf("gagal memulai ffmpeg: %w", err)
-	}
-	_ = ytOut.Close()
-
-	closer := func() error {
-		_ = ffOut.Close()
-		if ffCmd.Process != nil {
-			_ = ffCmd.Process.Kill()
-		}
-		if ytCmd.Process != nil {
-			_ = ytCmd.Process.Kill()
-		}
-		_ = ffCmd.Wait()
-		_ = ytCmd.Wait()
-		return nil
-	}
-
-	return &streamReadCloser{Reader: ffOut, closeFn: closer}, contentType, ext, nil
+func (e *Engine) prewarmStream(normalizedURL string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, _ = e.resolveStreamURLs(ctx, normalizedURL, "video", "best")
 }
 
-func (e *Engine) streamVideo(ctx context.Context, normalizedURL, quality string) (io.ReadCloser, string, string, error) {
-	selector := videoFormatSelector(quality)
+func (e *Engine) resolveStreamURLs(ctx context.Context, normalizedURL, mode, quality string) ([]string, error) {
+	var selector string
+	if mode == "audio" {
+		selector = "ba[ext=m4a]/ba/b"
+	} else {
+		selector = videoFormatSelector(quality)
+	}
+	cacheKey := normalizedURL + "|" + mode + "|" + selector
+
+	if e.streamCache != nil {
+		e.streamMu.Lock()
+		if entry, ok := e.streamCache[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
+			urls := append([]string(nil), entry.urls...)
+			e.streamMu.Unlock()
+			return urls, nil
+		}
+		if call, ok := e.inflight[cacheKey]; ok {
+			e.streamMu.Unlock()
+			select {
+			case <-call.done:
+				return append([]string(nil), call.urls...), call.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		call := &inflightCall{done: make(chan struct{})}
+		if e.inflight == nil {
+			e.inflight = make(map[string]*inflightCall)
+		}
+		e.inflight[cacheKey] = call
+		e.streamMu.Unlock()
+
+		urls, err := e.runYtDlpGetURLs(ctx, normalizedURL, selector)
+
+		e.streamMu.Lock()
+		call.urls = urls
+		call.err = err
+		close(call.done)
+		delete(e.inflight, cacheKey)
+		if err == nil && len(urls) > 0 {
+			if e.streamCache == nil {
+				e.streamCache = make(map[string]cachedStreamURLs)
+			}
+			e.streamCache[cacheKey] = cachedStreamURLs{
+				urls:      urls,
+				expiresAt: time.Now().Add(inspectTTL),
+			}
+		}
+		e.streamMu.Unlock()
+		return urls, err
+	}
+
+	return e.runYtDlpGetURLs(ctx, normalizedURL, selector)
+}
+
+func (e *Engine) runYtDlpGetURLs(ctx context.Context, normalizedURL, selector string) ([]string, error) {
 	resolveArgs := []string{
 		"--no-playlist",
 		"--no-warnings",
+		"--no-check-formats",
 		"--force-ipv4",
-		"--socket-timeout", "15",
+		"--socket-timeout", "10",
 		"-g",
 		"-f", selector,
 	}
@@ -388,11 +421,11 @@ func (e *Engine) streamVideo(ctx context.Context, normalizedURL, quality string)
 	defer cancel()
 
 	var stdout, stderr bytes.Buffer
-	resolveCmd := exec.CommandContext(resolveCtx, e.cfg.YtDlpPath, resolveArgs...)
-	resolveCmd.Stdout = &stdout
-	resolveCmd.Stderr = &stderr
-	if err := resolveCmd.Run(); err != nil {
-		return nil, "", "", errors.New(friendlyYtDlpError(stderr.String(), err))
+	cmd := exec.CommandContext(resolveCtx, e.cfg.YtDlpPath, resolveArgs...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, errors.New(friendlyYtDlpError(stderr.String(), err))
 	}
 
 	var urls []string
@@ -401,16 +434,133 @@ func (e *Engine) streamVideo(ctx context.Context, normalizedURL, quality string)
 			urls = append(urls, u)
 		}
 	}
+	if len(urls) == 0 {
+		return nil, errors.New("tidak dapat menemukan URL stream media")
+	}
+	return urls, nil
+}
+
+func (e *Engine) proxyHTTPStream(ctx context.Context, mediaURL, contentType, ext string) (*StreamResult, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+	client := e.streamHTTP
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("gagal menghubungkan ke sumber media: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
+		return nil, fmt.Errorf("sumber media mengembalikan status %d", resp.StatusCode)
+	}
+
+	return &StreamResult{
+		Body:          resp.Body,
+		ContentType:   contentType,
+		Ext:           ext,
+		ContentLength: resp.ContentLength,
+	}, nil
+}
+
+func (e *Engine) streamAudio(ctx context.Context, normalizedURL, quality string) (*StreamResult, error) {
+	urls, err := e.resolveStreamURLs(ctx, normalizedURL, "audio", quality)
+	if err != nil {
+		return nil, err
+	}
+	audioURL := urls[len(urls)-1]
+
+	var ffArgs []string
+	var contentType, ext string
+	switch quality {
+	case "m4a":
+		if strings.Contains(audioURL, "mime=audio%2Fmp4") || strings.Contains(audioURL, ".m4a") {
+			if res, err := e.proxyHTTPStream(ctx, audioURL, "audio/mp4", ".m4a"); err == nil {
+				return res, nil
+			}
+		}
+		ffArgs = []string{
+			"-hide_banner", "-loglevel", "error",
+			"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+			"-probesize", "32768", "-analyzeduration", "500000",
+			"-i", audioURL,
+			"-vn", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1",
+		}
+		contentType, ext = "audio/mp4", ".m4a"
+	case "mp3-192":
+		ffArgs = []string{
+			"-hide_banner", "-loglevel", "error",
+			"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+			"-probesize", "32768", "-analyzeduration", "500000",
+			"-i", audioURL,
+			"-vn", "-f", "mp3", "-b:a", "192k", "pipe:1",
+		}
+		contentType, ext = "audio/mpeg", ".mp3"
+	default:
+		ffArgs = []string{
+			"-hide_banner", "-loglevel", "error",
+			"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+			"-probesize", "32768", "-analyzeduration", "500000",
+			"-i", audioURL,
+			"-vn", "-f", "mp3", "-b:a", "320k", "pipe:1",
+		}
+		contentType, ext = "audio/mpeg", ".mp3"
+	}
+
+	ffCmd := exec.CommandContext(ctx, e.cfg.FFmpegPath, ffArgs...)
+	ffOut, err := ffCmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := ffCmd.Start(); err != nil {
+		return nil, fmt.Errorf("gagal memulai ffmpeg: %w", err)
+	}
+
+	closer := func() error {
+		_ = ffOut.Close()
+		if ffCmd.Process != nil {
+			_ = ffCmd.Process.Kill()
+		}
+		_ = ffCmd.Wait()
+		return nil
+	}
+
+	return &StreamResult{
+		Body:        &streamReadCloser{Reader: ffOut, closeFn: closer},
+		ContentType: contentType,
+		Ext:         ext,
+	}, nil
+}
+
+func (e *Engine) streamVideo(ctx context.Context, normalizedURL, quality string) (*StreamResult, error) {
+	urls, err := e.resolveStreamURLs(ctx, normalizedURL, "video", quality)
+	if err != nil {
+		return nil, err
+	}
 
 	if len(urls) >= 2 {
+		audioCodec := "aac"
+		if strings.Contains(urls[1], "mime=audio%2Fmp4") || strings.Contains(urls[1], ".m4a") {
+			audioCodec = "copy"
+		}
 		ffArgs := []string{
 			"-hide_banner", "-loglevel", "error",
+			"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+			"-probesize", "32768", "-analyzeduration", "500000",
+			"-fflags", "+nobuffer+genpts", "-flags", "low_delay",
 			"-i", urls[0],
+			"-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2",
+			"-probesize", "32768", "-analyzeduration", "500000",
 			"-i", urls[1],
 			"-map", "0:v:0",
 			"-map", "1:a:0",
 			"-c:v", "copy",
-			"-c:a", "aac",
+			"-c:a", audioCodec,
 			"-movflags", "frag_keyframe+empty_moov",
 			"-f", "mp4",
 			"pipe:1",
@@ -418,10 +568,10 @@ func (e *Engine) streamVideo(ctx context.Context, normalizedURL, quality string)
 		ffCmd := exec.CommandContext(ctx, e.cfg.FFmpegPath, ffArgs...)
 		ffOut, err := ffCmd.StdoutPipe()
 		if err != nil {
-			return nil, "", "", err
+			return nil, err
 		}
 		if err := ffCmd.Start(); err != nil {
-			return nil, "", "", fmt.Errorf("gagal memulai ffmpeg: %w", err)
+			return nil, fmt.Errorf("gagal memulai ffmpeg: %w", err)
 		}
 		closer := func() error {
 			_ = ffOut.Close()
@@ -431,15 +581,25 @@ func (e *Engine) streamVideo(ctx context.Context, normalizedURL, quality string)
 			_ = ffCmd.Wait()
 			return nil
 		}
-		return &streamReadCloser{Reader: ffOut, closeFn: closer}, "video/mp4", ".mp4", nil
+		return &StreamResult{
+			Body:        &streamReadCloser{Reader: ffOut, closeFn: closer},
+			ContentType: "video/mp4",
+			Ext:         ".mp4",
+		}, nil
 	}
 
-	// Single-stream (progressive MP4 or direct): pipe through yt-dlp -o - so cookies/headers apply.
+	// Single-stream URL: proxy directly via IPv4 HTTP client (zero extra yt-dlp process).
+	if res, err := e.proxyHTTPStream(ctx, urls[0], "video/mp4", ".mp4"); err == nil {
+		return res, nil
+	}
+
+	// Fallback: stream through yt-dlp -o - if direct HTTP needs custom cookies/headers.
+	selector := videoFormatSelector(quality)
 	ytArgs := []string{
 		"--no-playlist",
 		"--no-warnings",
 		"--force-ipv4",
-		"--socket-timeout", "15",
+		"--socket-timeout", "10",
 		"-f", selector,
 		"-o", "-",
 	}
@@ -449,10 +609,10 @@ func (e *Engine) streamVideo(ctx context.Context, normalizedURL, quality string)
 	ytCmd := exec.CommandContext(ctx, e.cfg.YtDlpPath, ytArgs...)
 	ytOut, err := ytCmd.StdoutPipe()
 	if err != nil {
-		return nil, "", "", err
+		return nil, err
 	}
 	if err := ytCmd.Start(); err != nil {
-		return nil, "", "", fmt.Errorf("gagal memulai yt-dlp: %w", err)
+		return nil, fmt.Errorf("gagal memulai yt-dlp: %w", err)
 	}
 	closer := func() error {
 		_ = ytOut.Close()
@@ -462,7 +622,11 @@ func (e *Engine) streamVideo(ctx context.Context, normalizedURL, quality string)
 		_ = ytCmd.Wait()
 		return nil
 	}
-	return &streamReadCloser{Reader: ytOut, closeFn: closer}, "video/mp4", ".mp4", nil
+	return &StreamResult{
+		Body:        &streamReadCloser{Reader: ytOut, closeFn: closer},
+		ContentType: "video/mp4",
+		Ext:         ".mp4",
+	}, nil
 }
 
 func videoFormatSelector(quality string) string {
