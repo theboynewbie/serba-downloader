@@ -1,0 +1,18 @@
+# Binaries & build artifacts
+*.exe
+*.dll
+*.so
+*.dylib
+serba-download
+dist/
+tmp/
+
+# Local download cache & cookies
+downloads/
+cookies.txt
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
