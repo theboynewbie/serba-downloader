@@ -46,6 +46,17 @@ type inflightCall struct {
 	err  error
 }
 
+type cachedFormatMap struct {
+	formats   []ytDlpFormat
+	expiresAt time.Time
+}
+
+type inflightFormatCall struct {
+	done    chan struct{}
+	formats []ytDlpFormat
+	err     error
+}
+
 // StreamResult carries an open media stream and HTTP response metadata.
 type StreamResult struct {
 	Body          io.ReadCloser
@@ -56,14 +67,17 @@ type StreamResult struct {
 
 // Engine wraps yt-dlp and ffmpeg execution.
 type Engine struct {
-	cfg         config.Config
-	httpClient  *http.Client
-	streamHTTP  *http.Client
-	cacheMu     sync.RWMutex
-	cache       map[string]cachedInspect
-	streamMu    sync.Mutex
-	streamCache map[string]cachedStreamURLs
-	inflight    map[string]*inflightCall
+	cfg            config.Config
+	httpClient     *http.Client
+	streamHTTP     *http.Client
+	cacheMu        sync.RWMutex
+	cache          map[string]cachedInspect
+	streamMu       sync.Mutex
+	streamCache    map[string]cachedStreamURLs
+	inflight       map[string]*inflightCall
+	formatMu       sync.Mutex
+	formatCache    map[string]cachedFormatMap
+	formatInflight map[string]*inflightFormatCall
 }
 
 // NewEngine creates a downloader Engine using the given configuration.
@@ -83,9 +97,11 @@ func NewEngine(cfg config.Config) *Engine {
 		streamHTTP: &http.Client{
 			Transport: ipv4Transport,
 		},
-		cache:       make(map[string]cachedInspect),
-		streamCache: make(map[string]cachedStreamURLs),
-		inflight:    make(map[string]*inflightCall),
+		cache:          make(map[string]cachedInspect),
+		streamCache:    make(map[string]cachedStreamURLs),
+		inflight:       make(map[string]*inflightCall),
+		formatCache:    make(map[string]cachedFormatMap),
+		formatInflight: make(map[string]*inflightFormatCall),
 	}
 }
 
@@ -117,6 +133,7 @@ type ytDlpDump struct {
 type ytDlpFormat struct {
 	FormatID       string  `json:"format_id"`
 	Ext            string  `json:"ext"`
+	URL            string  `json:"url"`
 	VCodec         string  `json:"vcodec"`
 	ACodec         string  `json:"acodec"`
 	Height         int     `json:"height"`
@@ -139,7 +156,7 @@ func (e *Engine) Inspect(ctx context.Context, rawURL string) (*MediaInfo, error)
 
 	if fastInfo, ok := e.inspectFast(ctx, plat, normalizedURL); ok {
 		e.setCachedInspect(normalizedURL, fastInfo)
-		go e.prewarmStream(normalizedURL)
+		go e.prewarmFormats(normalizedURL)
 		return fastInfo, nil
 	}
 
@@ -196,6 +213,7 @@ func (e *Engine) Inspect(ctx context.Context, rawURL string) (*MediaInfo, error)
 		AudioFormats: defaultAudioFormats(),
 	}
 	e.setCachedInspect(normalizedURL, info)
+	e.setCachedFormats(normalizedURL, dump.Formats)
 	return info, nil
 }
 
@@ -310,6 +328,8 @@ func (e *Engine) fetchOEmbed(ctx context.Context, endpoint string) (oEmbedRespon
 func defaultYouTubeVideoFormats() []FormatOption {
 	return []FormatOption{
 		{ID: "best", Label: "Kualitas Terbaik", Quality: "best", Container: "MP4", Mode: "video"},
+		{ID: "2160", Label: "4K Ultra HD", Quality: "2160", Container: "MP4", Resolution: "3840x2160", Mode: "video"},
+		{ID: "1440", Label: "2K QHD", Quality: "1440", Container: "MP4", Resolution: "2560x1440", Mode: "video"},
 		{ID: "1080", Label: "1080p Full HD", Quality: "1080", Container: "MP4", Resolution: "1920x1080", Mode: "video"},
 		{ID: "720", Label: "720p HD", Quality: "720", Container: "MP4", Resolution: "1280x720", Mode: "video"},
 		{ID: "480", Label: "480p SD", Quality: "480", Container: "MP4", Resolution: "854x480", Mode: "video"},
@@ -343,13 +363,217 @@ func (e *Engine) StreamDownload(ctx context.Context, rawURL, mode, quality strin
 	return e.streamVideo(ctx, normalizedURL, quality)
 }
 
-func (e *Engine) prewarmStream(normalizedURL string) {
+func (e *Engine) setCachedFormats(key string, formats []ytDlpFormat) {
+	if e.formatCache == nil || len(formats) == 0 {
+		return
+	}
+	e.formatMu.Lock()
+	e.formatCache[key] = cachedFormatMap{
+		formats:   formats,
+		expiresAt: time.Now().Add(inspectTTL),
+	}
+	e.formatMu.Unlock()
+}
+
+func (e *Engine) prewarmFormats(normalizedURL string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	_, _ = e.resolveStreamURLs(ctx, normalizedURL, "video", "best")
+	_, _ = e.getOrFetchFormats(ctx, normalizedURL)
+}
+
+func (e *Engine) getOrFetchFormats(ctx context.Context, normalizedURL string) ([]ytDlpFormat, error) {
+	if e.formatCache == nil {
+		return nil, errors.New("format cache unavailable")
+	}
+
+	e.formatMu.Lock()
+	if entry, ok := e.formatCache[normalizedURL]; ok && time.Now().Before(entry.expiresAt) {
+		formats := entry.formats
+		e.formatMu.Unlock()
+		return formats, nil
+	}
+	if call, ok := e.formatInflight[normalizedURL]; ok {
+		e.formatMu.Unlock()
+		select {
+		case <-call.done:
+			return call.formats, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &inflightFormatCall{done: make(chan struct{})}
+	if e.formatInflight == nil {
+		e.formatInflight = make(map[string]*inflightFormatCall)
+	}
+	e.formatInflight[normalizedURL] = call
+	e.formatMu.Unlock()
+
+	formats, err := e.fetchDumpFormats(ctx, normalizedURL)
+
+	e.formatMu.Lock()
+	call.formats = formats
+	call.err = err
+	close(call.done)
+	delete(e.formatInflight, normalizedURL)
+	if err == nil && len(formats) > 0 {
+		e.formatCache[normalizedURL] = cachedFormatMap{
+			formats:   formats,
+			expiresAt: time.Now().Add(inspectTTL),
+		}
+	}
+	e.formatMu.Unlock()
+	return formats, err
+}
+
+func (e *Engine) fetchDumpFormats(ctx context.Context, normalizedURL string) ([]ytDlpFormat, error) {
+	args := []string{
+		"--dump-single-json",
+		"--no-playlist",
+		"--no-warnings",
+		"--skip-download",
+		"--force-ipv4",
+		"--socket-timeout", "10",
+		"--extractor-retries", "1",
+	}
+	args = e.appendCookieArgs(args)
+	args = append(args, "--", normalizedURL)
+
+	fetchCtx, cancel := context.WithTimeout(ctx, e.cfg.MaxInspectTimeout)
+	defer cancel()
+
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(fetchCtx, e.cfg.YtDlpPath, args...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, errors.New(friendlyYtDlpError(stderr.String(), err))
+	}
+
+	var dump ytDlpDump
+	if err := json.Unmarshal(stdout.Bytes(), &dump); err != nil {
+		return nil, err
+	}
+	return dump.Formats, nil
+}
+
+// selectFormatURLs picks direct stream URL(s) from cached yt-dlp format metadata without spawning yt-dlp.
+func selectFormatURLs(formats []ytDlpFormat, mode, quality string) []string {
+	var valid []ytDlpFormat
+	for _, f := range formats {
+		if strings.TrimSpace(f.URL) != "" {
+			valid = append(valid, f)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+
+	if strings.EqualFold(mode, "audio") {
+		var bestAudio *ytDlpFormat
+		for i := range valid {
+			f := &valid[i]
+			if f.ACodec == "" || f.ACodec == "none" {
+				continue
+			}
+			isAudioOnly := f.VCodec == "" || f.VCodec == "none"
+			if bestAudio == nil {
+				bestAudio = f
+				continue
+			}
+			bestIsAudioOnly := bestAudio.VCodec == "" || bestAudio.VCodec == "none"
+			if isAudioOnly && !bestIsAudioOnly {
+				bestAudio = f
+				continue
+			}
+			if isAudioOnly == bestIsAudioOnly {
+				fM4A := f.Ext == "m4a" || f.Ext == "mp4"
+				bM4A := bestAudio.Ext == "m4a" || bestAudio.Ext == "mp4"
+				if fM4A && !bM4A {
+					bestAudio = f
+				} else if fM4A == bM4A && f.TBR > bestAudio.TBR {
+					bestAudio = f
+				}
+			}
+		}
+		if bestAudio != nil {
+			return []string{bestAudio.URL}
+		}
+		return nil
+	}
+
+	maxH, _ := strconv.Atoi(quality)
+	var bestVideo, bestAudio, bestProg *ytDlpFormat
+	for i := range valid {
+		f := &valid[i]
+		hasVideo := f.VCodec != "" && f.VCodec != "none"
+		hasAudio := f.ACodec != "" && f.ACodec != "none"
+
+		if !hasVideo && hasAudio {
+			if bestAudio == nil || preferAudioFormat(f, bestAudio) {
+				bestAudio = f
+			}
+			continue
+		}
+		if !hasVideo {
+			continue
+		}
+		if maxH > 0 && f.Height > maxH {
+			continue
+		}
+		if hasAudio {
+			if bestProg == nil || preferVideoFormat(f, bestProg) {
+				bestProg = f
+			}
+		} else {
+			if bestVideo == nil || preferVideoFormat(f, bestVideo) {
+				bestVideo = f
+			}
+		}
+	}
+
+	if bestVideo != nil && bestAudio != nil {
+		if bestProg != nil && bestProg.Height >= bestVideo.Height && bestProg.Ext == "mp4" {
+			return []string{bestProg.URL}
+		}
+		return []string{bestVideo.URL, bestAudio.URL}
+	}
+	if bestProg != nil {
+		return []string{bestProg.URL}
+	}
+	if bestVideo != nil && bestAudio == nil {
+		return []string{bestVideo.URL}
+	}
+	return nil
+}
+
+func preferVideoFormat(cand, cur *ytDlpFormat) bool {
+	if cand.Height != cur.Height {
+		return cand.Height > cur.Height
+	}
+	candMP4 := cand.Ext == "mp4"
+	curMP4 := cur.Ext == "mp4"
+	if candMP4 != curMP4 {
+		return candMP4
+	}
+	return cand.TBR > cur.TBR
+}
+
+func preferAudioFormat(cand, cur *ytDlpFormat) bool {
+	candM4A := cand.Ext == "m4a" || cand.Ext == "mp4"
+	curM4A := cur.Ext == "m4a" || cur.Ext == "mp4"
+	if candM4A != curM4A {
+		return candM4A
+	}
+	return cand.TBR > cur.TBR
 }
 
 func (e *Engine) resolveStreamURLs(ctx context.Context, normalizedURL, mode, quality string) ([]string, error) {
+	if formats, err := e.getOrFetchFormats(ctx, normalizedURL); err == nil {
+		if urls := selectFormatURLs(formats, mode, quality); len(urls) > 0 {
+			return urls, nil
+		}
+	}
+
 	var selector string
 	if mode == "audio" {
 		selector = "ba[ext=m4a]/ba/b"

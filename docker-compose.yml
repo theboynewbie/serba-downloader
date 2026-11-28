@@ -1,6 +1,7 @@
 services:
   serba-download:
     build: .
+    pull_policy: build
     container_name: serba-download
     restart: unless-stopped
     ports:

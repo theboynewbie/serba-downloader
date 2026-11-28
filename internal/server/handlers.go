@@ -230,7 +230,7 @@ func (s *Server) handleStreamDownload(w http.ResponseWriter, r *http.Request) {
 	defer res.Body.Close()
 
 	// Read first chunk before committing response headers so startup errors return clean JSON.
-	buf := make([]byte, 16*1024)
+	buf := make([]byte, 1024)
 	n, readErr := res.Body.Read(buf)
 	if n == 0 && readErr != nil {
 		writeError(w, http.StatusBadGateway, "gagal memulai streaming media dari platform")

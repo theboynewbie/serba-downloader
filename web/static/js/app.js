@@ -671,7 +671,7 @@
       const data = await res.json();
       if (data.status === 'ok') {
         el.engineDot.className = 'status-dot ok';
-        el.engineLabel.textContent = 'yt-dlp ' + (data.yt_dlp || 'ready');
+        el.engineLabel.textContent = 'yt-dlp ' + (data.yt_dlp || 'ready') + (data.version ? ' · v' + data.version : '');
       } else {
         el.engineDot.className = 'status-dot err';
         el.engineLabel.textContent = 'engine terbatas';

@@ -65,6 +65,35 @@ func TestBuildDownloadFilename(t *testing.T) {
 	}
 }
 
+func TestSelectFormatURLs(t *testing.T) {
+	formats := []ytDlpFormat{
+		{FormatID: "18", Ext: "mp4", URL: "https://cdn/prog360.mp4", VCodec: "avc1", ACodec: "mp4a", Height: 360, TBR: 500},
+		{FormatID: "137", Ext: "mp4", URL: "https://cdn/v1080.mp4", VCodec: "avc1", ACodec: "none", Height: 1080, TBR: 2500},
+		{FormatID: "401", Ext: "mp4", URL: "https://cdn/v2160.mp4", VCodec: "av01", ACodec: "none", Height: 2160, TBR: 8000},
+		{FormatID: "140", Ext: "m4a", URL: "https://cdn/a128.m4a", VCodec: "none", ACodec: "mp4a", TBR: 128},
+	}
+
+	best := selectFormatURLs(formats, "video", "best")
+	if len(best) != 2 || best[0] != "https://cdn/v2160.mp4" || best[1] != "https://cdn/a128.m4a" {
+		t.Fatalf("unexpected best urls: %v", best)
+	}
+
+	hd := selectFormatURLs(formats, "video", "1080")
+	if len(hd) != 2 || hd[0] != "https://cdn/v1080.mp4" || hd[1] != "https://cdn/a128.m4a" {
+		t.Fatalf("unexpected 1080p urls: %v", hd)
+	}
+
+	sd := selectFormatURLs(formats, "video", "360")
+	if len(sd) != 1 || sd[0] != "https://cdn/prog360.mp4" {
+		t.Fatalf("expected progressive 360p url, got %v", sd)
+	}
+
+	aud := selectFormatURLs(formats, "audio", "mp3-320")
+	if len(aud) != 1 || aud[0] != "https://cdn/a128.m4a" {
+		t.Fatalf("unexpected audio url: %v", aud)
+	}
+}
+
 func TestExtractFinalFilePath(t *testing.T) {
 	line := "SERBA_FILE:/data/downloads/abc/My Video.mp4"
 	fp, ok := ExtractFinalFilePath(line)
