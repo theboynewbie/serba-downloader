@@ -12,6 +12,7 @@
     activeInspectorJobID: null,
     lastAnalyzedURL: '',
     inspectController: null,
+    formatsController: null,
     debounceTimer: null,
   };
 
@@ -131,6 +132,10 @@
     if (state.inspectController) {
       state.inspectController.abort();
       state.inspectController = null;
+    }
+    if (state.formatsController) {
+      state.formatsController.abort();
+      state.formatsController = null;
     }
     el.urlInput.value = '';
     state.media = null;
@@ -259,6 +264,51 @@
     updateSegmentedUI();
     renderFormatOptions();
     el.inspectorCard.classList.remove('hidden');
+
+    if (info.formats_loading) {
+      hydrateFormats(info.webpage_url || el.urlInput.value.trim());
+    }
+  }
+
+  async function hydrateFormats(targetURL) {
+    if (state.formatsController) {
+      state.formatsController.abort();
+    }
+    state.formatsController = new AbortController();
+    try {
+      const res = await fetch('/api/formats', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: targetURL }),
+        signal: state.formatsController.signal,
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!state.media) return;
+
+      state.media.formats_loading = false;
+      if (data.duration && data.duration > 0) {
+        state.media.duration = data.duration;
+        state.media.duration_text = data.duration_text;
+        el.mediaDuration.textContent = data.duration_text;
+        el.mediaDuration.classList.remove('hidden');
+      }
+      if (Array.isArray(data.video_formats) && data.video_formats.length > 0) {
+        state.media.video_formats = data.video_formats;
+        if (state.mode === 'video' && !data.video_formats.some((f) => f.quality === state.quality)) {
+          state.quality = 'best';
+        }
+      }
+      if (Array.isArray(data.audio_formats) && data.audio_formats.length > 0) {
+        state.media.audio_formats = data.audio_formats;
+      }
+      renderFormatOptions();
+    } catch (_) {
+      if (state.media) {
+        state.media.formats_loading = false;
+        renderFormatOptions();
+      }
+    }
   }
 
   el.segBtns.forEach((btn) => {
@@ -307,6 +357,10 @@
         const sizeSpan = document.createElement('span');
         sizeSpan.textContent = formatBytes(opt.filesize);
         meta.appendChild(sizeSpan);
+      } else if (state.media.formats_loading) {
+        const loadingSpan = document.createElement('span');
+        loadingSpan.textContent = 'menghitung...';
+        meta.appendChild(loadingSpan);
       }
       const badge = document.createElement('span');
       badge.className = 'fmt-badge';
@@ -341,6 +395,14 @@
     document.body.appendChild(a);
     a.click();
     a.remove();
+
+    const btnLabel = el.downloadBtn.querySelector('.btn-label');
+    if (btnLabel) {
+      btnLabel.textContent = 'Menyiapkan unduhan...';
+      setTimeout(() => {
+        btnLabel.textContent = 'Mulai Unduh';
+      }, 1500);
+    }
 
     showInlineDirectDownload(cleanFilename, streamURL);
     recordClientHistory({

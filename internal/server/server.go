@@ -13,11 +13,12 @@ import (
 	"github.com/theboynewbie/serba-downloader/web"
 )
 
-const AppVersion = "1.2.0"
+const AppVersion = "1.3.0"
 
 // Inspector abstracts metadata inspection, health checks, and direct streaming for testability.
 type Inspector interface {
 	Inspect(ctx context.Context, rawURL string) (*downloader.MediaInfo, error)
+	FetchFormats(ctx context.Context, rawURL string) (*downloader.FormatsResponse, error)
 	CheckHealth(ctx context.Context) (string, bool, error)
 	StreamDownload(ctx context.Context, rawURL, mode, quality string) (*downloader.StreamResult, error)
 }
@@ -59,6 +60,7 @@ func New(cfg config.Config, inspector Inspector, manager *downloader.Manager) *S
 
 	mux.HandleFunc("GET /api/health", s.handleHealth)
 	mux.HandleFunc("POST /api/info", s.handleInfo)
+	mux.HandleFunc("POST /api/formats", s.handleFormats)
 	mux.HandleFunc("POST /api/downloads", s.handleCreateDownload)
 	mux.HandleFunc("GET /api/jobs", s.handleListJobs)
 	mux.HandleFunc("GET /api/jobs/{id}", s.handleGetJob)

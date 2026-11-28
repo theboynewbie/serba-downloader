@@ -14,10 +14,19 @@ type MediaInfo struct {
 	Duration     int64             `json:"duration"`
 	DurationText string            `json:"duration_text"`
 	Thumbnail    string            `json:"thumbnail"`
-	Platform     platform.Platform `json:"platform"`
-	WebpageURL   string            `json:"webpage_url"`
-	VideoFormats []FormatOption    `json:"video_formats"`
-	AudioFormats []FormatOption    `json:"audio_formats"`
+	Platform       platform.Platform `json:"platform"`
+	WebpageURL     string            `json:"webpage_url"`
+	FormatsLoading bool              `json:"formats_loading,omitempty"`
+	VideoFormats   []FormatOption    `json:"video_formats"`
+	AudioFormats   []FormatOption    `json:"audio_formats"`
+}
+
+// FormatsResponse carries hydrated duration and exact file sizes for a URL.
+type FormatsResponse struct {
+	Duration     int64          `json:"duration"`
+	DurationText string         `json:"duration_text"`
+	VideoFormats []FormatOption `json:"video_formats"`
+	AudioFormats []FormatOption `json:"audio_formats"`
 }
 
 // FormatOption represents a single downloadable quality preset.

@@ -40,6 +40,15 @@ func (fakeInspector) CheckHealth(_ context.Context) (string, bool, error) {
 	return "2026.01.01", true, nil
 }
 
+func (fakeInspector) FetchFormats(_ context.Context, _ string) (*downloader.FormatsResponse, error) {
+	return &downloader.FormatsResponse{
+		Duration:     65,
+		DurationText: "1:05",
+		VideoFormats: []downloader.FormatOption{{ID: "best", Label: "Kualitas Terbaik", Quality: "best", Container: "MP4", Filesize: 1234567, Mode: "video"}},
+		AudioFormats: []downloader.FormatOption{{ID: "mp3-320", Label: "MP3 320 kbps", Quality: "mp3-320", Container: "MP3", Filesize: 2600000, Mode: "audio"}},
+	}, nil
+}
+
 func (fakeInspector) StreamDownload(_ context.Context, _ string, mode, _ string) (*downloader.StreamResult, error) {
 	if mode == "audio" {
 		return &downloader.StreamResult{

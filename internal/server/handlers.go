@@ -73,6 +73,24 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, info)
 }
 
+func (s *Server) handleFormats(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	formats, err := s.inspector.FetchFormats(r.Context(), req.URL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, formats)
+}
+
 func (s *Server) handleCreateDownload(w http.ResponseWriter, r *http.Request) {
 	var req downloader.DownloadRequest
 	if err := decodeJSONBody(r, &req); err != nil {

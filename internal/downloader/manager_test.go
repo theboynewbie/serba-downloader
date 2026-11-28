@@ -67,30 +67,39 @@ func TestBuildDownloadFilename(t *testing.T) {
 
 func TestSelectFormatURLs(t *testing.T) {
 	formats := []ytDlpFormat{
-		{FormatID: "18", Ext: "mp4", URL: "https://cdn/prog360.mp4", VCodec: "avc1", ACodec: "mp4a", Height: 360, TBR: 500},
-		{FormatID: "137", Ext: "mp4", URL: "https://cdn/v1080.mp4", VCodec: "avc1", ACodec: "none", Height: 1080, TBR: 2500},
-		{FormatID: "401", Ext: "mp4", URL: "https://cdn/v2160.mp4", VCodec: "av01", ACodec: "none", Height: 2160, TBR: 8000},
-		{FormatID: "140", Ext: "m4a", URL: "https://cdn/a128.m4a", VCodec: "none", ACodec: "mp4a", TBR: 128},
+		{FormatID: "18", Ext: "mp4", URL: "https://cdn/prog360.mp4", VCodec: "avc1", ACodec: "mp4a", Height: 360, TBR: 500, HTTPHeaders: map[string]string{"User-Agent": "TestUA/1.0"}},
+		{FormatID: "137", Ext: "mp4", URL: "https://cdn/v1080.mp4", VCodec: "avc1", ACodec: "none", Height: 1080, TBR: 2500, Filesize: 20_000_000},
+		{FormatID: "401", Ext: "mp4", URL: "https://cdn/v2160.mp4", VCodec: "av01", ACodec: "none", Height: 2160, TBR: 8000, Filesize: 60_000_000},
+		{FormatID: "140", Ext: "m4a", URL: "https://cdn/a128.m4a", VCodec: "none", ACodec: "mp4a", TBR: 128, Filesize: 2_000_000},
 	}
 
-	best := selectFormatURLs(formats, "video", "best")
+	best, _ := selectFormatURLs(formats, "video", "best")
 	if len(best) != 2 || best[0] != "https://cdn/v2160.mp4" || best[1] != "https://cdn/a128.m4a" {
 		t.Fatalf("unexpected best urls: %v", best)
 	}
 
-	hd := selectFormatURLs(formats, "video", "1080")
+	hd, _ := selectFormatURLs(formats, "video", "1080")
 	if len(hd) != 2 || hd[0] != "https://cdn/v1080.mp4" || hd[1] != "https://cdn/a128.m4a" {
 		t.Fatalf("unexpected 1080p urls: %v", hd)
 	}
 
-	sd := selectFormatURLs(formats, "video", "360")
-	if len(sd) != 1 || sd[0] != "https://cdn/prog360.mp4" {
-		t.Fatalf("expected progressive 360p url, got %v", sd)
+	sd, ua := selectFormatURLs(formats, "video", "360")
+	if len(sd) != 1 || sd[0] != "https://cdn/prog360.mp4" || ua != "TestUA/1.0" {
+		t.Fatalf("expected progressive 360p url with UA, got %v %q", sd, ua)
 	}
 
-	aud := selectFormatURLs(formats, "audio", "mp3-320")
+	aud, _ := selectFormatURLs(formats, "audio", "mp3-320")
 	if len(aud) != 1 || aud[0] != "https://cdn/a128.m4a" {
 		t.Fatalf("unexpected audio url: %v", aud)
+	}
+
+	vOpts := buildVideoFormats(formats, 120)
+	if len(vOpts) < 2 || vOpts[0].Filesize != 62_000_000 {
+		t.Fatalf("expected best filesize 62000000, got %+v", vOpts[0])
+	}
+	aOpts := buildAudioFormats(120, formats)
+	if len(aOpts) != 3 || aOpts[0].Filesize == 0 {
+		t.Fatalf("expected estimated audio sizes, got %+v", aOpts)
 	}
 }
 
