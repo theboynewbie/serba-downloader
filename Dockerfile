@@ -24,6 +24,7 @@ RUN apk add --no-cache \
     && chown -R serba:serba /data \
     && printf '%s\n' \
         '--js-runtimes node:/usr/bin/node' \
+        '--remote-components ejs:github' \
         '--force-ipv4' \
         '--socket-timeout 15' \
         '--cache-dir /data/.cache' \

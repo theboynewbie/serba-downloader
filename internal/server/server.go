@@ -13,7 +13,7 @@ import (
 	"github.com/theboynewbie/serba-downloader/web"
 )
 
-const AppVersion = "1.3.0"
+const AppVersion = "1.3.1"
 
 // Inspector abstracts metadata inspection, health checks, and direct streaming for testability.
 type Inspector interface {

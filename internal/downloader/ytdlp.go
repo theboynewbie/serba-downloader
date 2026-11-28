@@ -1077,10 +1077,8 @@ func (e *Engine) Download(ctx context.Context, job *Job, targetDir string, onPro
 	return resolvedPath, info.Size(), nil
 }
 
-func (e *Engine) appendYouTubeFastArgs(args []string, plat platform.Platform) []string {
-	if plat == platform.YouTube && e.cfg.CookiesFile == "" {
-		args = append(args, "--extractor-args", "youtube:player_client=android_vr,ios,web")
-	}
+func (e *Engine) appendYouTubeFastArgs(args []string, _ platform.Platform) []string {
+	// Use yt-dlp's default client stack so 4K/2K/1080p/720p DASH formats remain available.
 	return args
 }
 
